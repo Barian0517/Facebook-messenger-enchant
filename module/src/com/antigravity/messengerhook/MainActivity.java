@@ -61,6 +61,14 @@ public class MainActivity extends Activity {
         });
         card.addView(swAntiRecall);
 
+        Switch swEphemeral = makeSwitch("保存限時相片（解除閱後即焚，永久可看可存）", ModuleConfig.saveEphemeralEnabled);
+        swEphemeral.setPadding(0, 0, 0, 28);
+        swEphemeral.setOnCheckedChangeListener((b, isChecked) -> {
+            ModuleConfig.setSaveEphemeral(this, isChecked);
+            Toast.makeText(this, "保存限時相片已" + (isChecked ? "開啟" : "關閉"), Toast.LENGTH_SHORT).show();
+        });
+        card.addView(swEphemeral);
+
         Switch swFloat = makeSwitch("顯示應用內「一鍵已讀」懸浮按鈕", ModuleConfig.showFloatEnabled);
         swFloat.setOnCheckedChangeListener((b, isChecked) -> {
             ModuleConfig.setShowFloat(this, isChecked);

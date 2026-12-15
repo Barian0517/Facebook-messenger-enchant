@@ -11,6 +11,7 @@ public final class ModuleConfig {
 
     public static volatile boolean antiReadEnabled = true;
     public static volatile boolean antiRecallEnabled = true;
+    public static volatile boolean saveEphemeralEnabled = true;
     public static volatile boolean showFloatEnabled = true;
 
     public static void syncFromProvider(Context ctx) {
@@ -21,6 +22,7 @@ public final class ModuleConfig {
             if (res != null) {
                 antiReadEnabled = res.getBoolean(ConfigProvider.KEY_ANTI_READ, true);
                 antiRecallEnabled = res.getBoolean(ConfigProvider.KEY_ANTI_RECALL, true);
+                saveEphemeralEnabled = res.getBoolean(ConfigProvider.KEY_SAVE_EPHEMERAL, true);
                 showFloatEnabled = res.getBoolean(ConfigProvider.KEY_SHOW_FLOAT, true);
             }
         } catch (Throwable ignored) {
@@ -35,6 +37,11 @@ public final class ModuleConfig {
     public static void setAntiRecall(Context ctx, boolean enabled) {
         antiRecallEnabled = enabled;
         pushToProvider(ctx, ConfigProvider.KEY_ANTI_RECALL, enabled);
+    }
+
+    public static void setSaveEphemeral(Context ctx, boolean enabled) {
+        saveEphemeralEnabled = enabled;
+        pushToProvider(ctx, ConfigProvider.KEY_SAVE_EPHEMERAL, enabled);
     }
 
     public static void setShowFloat(Context ctx, boolean enabled) {

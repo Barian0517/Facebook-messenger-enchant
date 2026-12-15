@@ -199,10 +199,18 @@ public final class FloatingOverlayManager {
             Switch swAntiRecall = new Switch(activity);
             swAntiRecall.setText("防撤回 (SQLite 救回 + 🚫 標記)");
             swAntiRecall.setChecked(ModuleConfig.antiRecallEnabled);
-            swAntiRecall.setPadding(0, 20, 0, 20);
+            swAntiRecall.setPadding(0, 20, 0, 12);
             swAntiRecall.setOnCheckedChangeListener((b, isChecked) ->
                     ModuleConfig.setAntiRecall(activity, isChecked));
             panel.addView(swAntiRecall);
+
+            Switch swEphemeral = new Switch(activity);
+            swEphemeral.setText("保存限時相片 (解除閱後即焚)");
+            swEphemeral.setChecked(ModuleConfig.saveEphemeralEnabled);
+            swEphemeral.setPadding(0, 8, 0, 20);
+            swEphemeral.setOnCheckedChangeListener((b, isChecked) ->
+                    ModuleConfig.setSaveEphemeral(activity, isChecked));
+            panel.addView(swEphemeral);
 
             TextView status = new TextView(activity);
             status.setText("當前攔截：" + ReadReceiptHook.getCurrentTargetSummary()

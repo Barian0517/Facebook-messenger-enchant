@@ -71,6 +71,7 @@ public final class AntiRecallHook {
 
     private static final class RowOverrides {
         final String sourceMsgId;
+        boolean isEphemeralOnly = false;
         final Map<Integer, String> strOverrides = new HashMap<>();
         final Map<Integer, Integer> intOverrides = new HashMap<>();
         final Map<Integer, Boolean> boolOverrides = new HashMap<>();
@@ -485,7 +486,8 @@ public final class AntiRecallHook {
                         if (!isRecalledRow) {
                             Object parentRs = extractJqlResultSet(arg);
                             Map<Integer, RowOverrides> rowMap = (parentRs != null) ? restoredSets.get(parentRs) : null;
-                            if (rowMap != null && rowMap.containsKey(rowIndex)) {
+                            RowOverrides ov = (rowMap != null) ? rowMap.get(rowIndex) : null;
+                            if (ov != null && !ov.isEphemeralOnly) {
                                 isRecalledRow = true;
                             }
                         }
@@ -543,6 +545,32 @@ public final class AntiRecallHook {
                         Map<Integer, RowOverrides> rowMap = restoredSets.get(parentRs);
                         RowOverrides ov = (rowMap != null) ? rowMap.get(rowIdx) : null;
                         if (ov != null) {
+                            // Ephemeral / View-Once photo converted to permanent photo:
+                            // persist its attachment while present, and restore from disk if expired!
+                            if (ov.isEphemeralOnly) {
+                                if (DexResolver.childAttachMethod.equals(mName) || "A00".equals(mName)) {
+                                    if (child != null) {
+                                        Object innerJql = extractJqlResultSet(child);
+                                        if (innerJql != null && isNonEmptyResultSet(innerJql)) {
+                                            savedChildResultSets.put(key, child);
+                                            persistWrappedJqlToDisk(key, innerJql, child.getClass().getName());
+                                            return;
+                                        }
+                                    }
+                                    // Expired/cleared on server -> restore from disk!
+                                    Object saved = savedChildResultSets.get(key);
+                                    if (saved == null) {
+                                        saved = loadWrappedJqlFromDisk(cl, key);
+                                        if (saved != null) savedChildResultSets.put(key, saved);
+                                    }
+                                    if (saved != null) {
+                                        param.setResult(saved);
+                                        XposedBridge.log(MainHook.TAG + "Restored expired view-once photo: " + key);
+                                    }
+                                }
+                                return;
+                            }
+
                             // For auto-resolved reaction child method (590: A03), inject native "🚫" wrapper!
                             if (DexResolver.childReactionMethod.equals(mName)
                                     && (child == null || !isNonEmptyResultSet(extractJqlResultSet(child)))) {
@@ -730,6 +758,31 @@ public final class AntiRecallHook {
                     if (ModuleConfig.antiRecallEnabled) {
                         if (rowRestores == null) rowRestores = new HashMap<>();
                         rowRestores.put(r, ov);
+                    }
+                    continue;
+                }
+
+                // Case E: View-Once / Ephemeral Photo (限時相片):
+                // Verified columns: col 82 == 8 (ephemeral media), col 25 == true (is_ephemeral),
+                // col 30 == duration (e.g. 86400), col 31 == ephemeral_type (1), col 32 == view_state (9).
+                // Convert to a permanent normal photo (col 82=0, col 25=false, col 30/31/32=0) so it can
+                // be viewed & saved anytime and never expires!
+                if (ModuleConfig.saveEphemeralEnabled) {
+                    Integer ephType = safeGetInt(rs, r, 31);
+                    Boolean isEph = safeGetBool(rs, r, 25);
+                    if ((renderType != null && renderType == 8)
+                            || (ephType != null && ephType > 0)
+                            || Boolean.TRUE.equals(isEph)) {
+                        RowOverrides ephOv = new RowOverrides(msgId);
+                        ephOv.isEphemeralOnly = true;
+                        ephOv.intOverrides.put(COL_RENDER_TYPE, 0);
+                        ephOv.intOverrides.put(30, 0);
+                        ephOv.intOverrides.put(31, 0);
+                        ephOv.intOverrides.put(32, 0);
+                        ephOv.boolOverrides.put(25, Boolean.FALSE);
+                        if (rowRestores == null) rowRestores = new HashMap<>();
+                        rowRestores.put(r, ephOv);
+                        XposedBridge.log(MainHook.TAG + "Preserved view-once/ephemeral photo as permanent: " + msgId);
                     }
                 }
             }
