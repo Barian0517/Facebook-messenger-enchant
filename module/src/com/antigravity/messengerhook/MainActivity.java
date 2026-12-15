@@ -69,6 +69,14 @@ public class MainActivity extends Activity {
         });
         card.addView(swEphemeral);
 
+        Switch swStickers = makeSwitch("解鎖貼圖商店「無法取得貼圖集」下載限制", ModuleConfig.unlockStickersEnabled);
+        swStickers.setPadding(0, 0, 0, 28);
+        swStickers.setOnCheckedChangeListener((b, isChecked) -> {
+            ModuleConfig.setUnlockStickers(this, isChecked);
+            Toast.makeText(this, "解鎖貼圖集下載已" + (isChecked ? "開啟" : "關閉"), Toast.LENGTH_SHORT).show();
+        });
+        card.addView(swStickers);
+
         Switch swFloat = makeSwitch("顯示應用內「一鍵已讀」懸浮按鈕", ModuleConfig.showFloatEnabled);
         swFloat.setOnCheckedChangeListener((b, isChecked) -> {
             ModuleConfig.setShowFloat(this, isChecked);
