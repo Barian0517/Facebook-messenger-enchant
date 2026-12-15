@@ -57,9 +57,10 @@ public final class ReadReceiptHook {
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         ClassLoader cl = lpparam.classLoader;
 
-        // 1. Hook X.4Z2.A02(long) -> MailboxSDK.markAsReadThread
+        // 1. Hook MailboxSDK.markAsReadThread(long) (auto-resolved by DexResolver)
         try {
-            XposedHelpers.findAndHookMethod("X.4Z2", cl, "A02", long.class, new XC_MethodHook() {
+            XposedHelpers.findAndHookMethod(
+                    DexResolver.markReadClass, cl, DexResolver.markReadMethod, long.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (!ModuleConfig.antiReadEnabled || manualReadInProgress) {
@@ -78,34 +79,34 @@ public final class ReadReceiptHook {
                     SUPPRESS_SUBMIT.remove();
                 }
             });
-            XposedBridge.log(MainHook.TAG + "Hooked X.4Z2.A02(long)");
+            XposedBridge.log(MainHook.TAG + "Hooked " + DexResolver.markReadClass + "." + DexResolver.markReadMethod + "(long)");
         } catch (Throwable t) {
-            XposedBridge.log(MainHook.TAG + "Failed to hook X.4Z2.A02: " + t);
+            XposedBridge.log(MainHook.TAG + "Failed to hook markRead: " + t);
         }
 
-        // 2. Hook X.3BJ.A02(X.3B2, X.3BJ, MailboxCallback) to suppress actual MailboxCallback submission
+        // 2. Hook MailboxCallback submit helper (auto-resolved by DexResolver)
         try {
-            Class<?> cls3B2 = XposedHelpers.findClass("X.3B2", cl);
-            Class<?> cls3BJ = XposedHelpers.findClass("X.3BJ", cl);
+            Class<?> clsSubmit = XposedHelpers.findClass(DexResolver.submitCbClass, cl);
             Class<?> clsCb = XposedHelpers.findClass("com.facebook.msys.mca.MailboxCallback", cl);
-            XposedHelpers.findAndHookMethod(cls3BJ, "A02", cls3B2, cls3BJ, clsCb, new XC_MethodHook() {
+            XposedBridge.hookAllMethods(clsSubmit, DexResolver.submitCbMethod, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(SUPPRESS_SUBMIT.get())) {
-                        // Return true without scheduling the MailboxCallback so X.4Z2.A02 returns a valid X.2M6
+                    if (Boolean.TRUE.equals(SUPPRESS_SUBMIT.get())
+                            && param.args != null && param.args.length == 3
+                            && clsCb.isInstance(param.args[2])) {
                         param.setResult(Boolean.TRUE);
                     }
                 }
             });
-            XposedBridge.log(MainHook.TAG + "Hooked X.3BJ.A02");
+            XposedBridge.log(MainHook.TAG + "Hooked " + DexResolver.submitCbClass + "." + DexResolver.submitCbMethod);
         } catch (Throwable t) {
-            XposedBridge.log(MainHook.TAG + "Failed to hook X.3BJ.A02: " + t);
+            XposedBridge.log(MainHook.TAG + "Failed to hook submitCb: " + t);
         }
 
-        // 3. Hook X.AJg.A00(...) -> markAsReadThreadWithThreadIdentifier
+        // 3. Hook markAsReadThreadWithThreadIdentifier (auto-resolved by DexResolver)
         try {
-            Class<?> clsAjg = XposedHelpers.findClass("X.AJg", cl);
-            XposedBridge.hookAllMethods(clsAjg, "A00", new XC_MethodHook() {
+            Class<?> clsAjg = XposedHelpers.findClass(DexResolver.markReadIdClass, cl);
+            XposedBridge.hookAllMethods(clsAjg, DexResolver.markReadIdMethod, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (!ModuleConfig.antiReadEnabled || manualReadInProgress) {
@@ -123,9 +124,9 @@ public final class ReadReceiptHook {
                     }
                 }
             });
-            XposedBridge.log(MainHook.TAG + "Hooked X.AJg.A00");
+            XposedBridge.log(MainHook.TAG + "Hooked " + DexResolver.markReadIdClass + "." + DexResolver.markReadIdMethod);
         } catch (Throwable t) {
-            XposedBridge.log(MainHook.TAG + "Failed to hook X.AJg.A00: " + t);
+            XposedBridge.log(MainHook.TAG + "Failed to hook markReadWithId: " + t);
         }
     }
 
@@ -140,7 +141,7 @@ public final class ReadReceiptHook {
         try {
             if (lastSdkFeature != null && lastThreadId != -1L) {
                 long tid = lastThreadId;
-                XposedHelpers.callMethod(lastSdkFeature, "A02", tid);
+                XposedHelpers.callMethod(lastSdkFeature, DexResolver.markReadMethod, tid);
                 XposedBridge.log(MainHook.TAG + "Manual markAsReadThread sent: " + tid);
                 lastThreadId = -1L;
                 sent = true;

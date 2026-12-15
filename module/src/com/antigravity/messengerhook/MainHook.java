@@ -15,6 +15,15 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         XposedBridge.log(TAG + "Loaded in " + lpparam.packageName + " (process=" + lpparam.processName + ")");
 
+        // Auto-resolve obfuscated DEX symbols once per Messenger version update (cached on disk)
+        try {
+            if (lpparam.appInfo != null) {
+                DexResolver.resolve(lpparam.appInfo.sourceDir, lpparam.appInfo.dataDir);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "DexResolver error (falling back to defaults): " + t);
+        }
+
         try {
             ReadReceiptHook.init(lpparam);
         } catch (Throwable t) {

@@ -206,7 +206,8 @@ public final class FloatingOverlayManager {
 
             TextView status = new TextView(activity);
             status.setText("當前攔截：" + ReadReceiptHook.getCurrentTargetSummary()
-                    + "\n本地資料庫已收錄訊息：" + AntiRecallHook.getTotalSavedCount() + " 則");
+                    + "\n本地資料庫已收錄訊息：" + AntiRecallHook.getTotalSavedCount() + " 則"
+                    + "\nDEX 自動分析：" + DexResolver.lastStatus);
             status.setPadding(0, 12, 0, 20);
             panel.addView(status);
 

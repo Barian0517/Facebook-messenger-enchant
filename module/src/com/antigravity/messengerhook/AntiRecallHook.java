@@ -459,47 +459,61 @@ public final class AntiRecallHook {
             XposedBridge.log(MainHook.TAG + "Failed to hook JQLResultSet: " + t);
         }
 
-        // 2. Hook X.7fm.A04 (Main ThreadView MessageBuilder reaction setter)
-        //    Bytecode-verified: writes MessageReactionsCount directly to param.args[2] (X.96I).A0u!
+        // 2. Hook reaction binder (auto-resolved by DexResolver, e.g. X.7fm.A04)
+        //    Dynamically locates MessageReactionsCount & MessageReactions fields by type!
         try {
-            Class<?> cls7fm = XposedHelpers.findClass("X.7fm", cl);
-            XposedBridge.hookAllMethods(cls7fm, "A04", new XC_MethodHook() {
+            Class<?> clsBinder = XposedHelpers.findClass(DexResolver.reactionBinderClass, cl);
+            Class<?> mrcCls = XposedHelpers.findClass(
+                    "com.facebook.xapp.messaging.reactions.multi.model.MessageReactionsCount", cl);
+            Class<?> mrCls = XposedHelpers.findClass(
+                    "com.facebook.messaging.model.messages.MessageReactions", cl);
+            XposedBridge.hookAllMethods(clsBinder, DexResolver.reactionBinderMethod, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (!ModuleConfig.antiRecallEnabled) return;
-                    if (param.args == null || param.args.length < 8) return;
-                    Object builder96I = param.args[2];
-                    if (builder96I == null) return;
-                    int rowIndex = (Integer) param.args[7];
+                    if (param.args == null || param.args.length < 3) return;
+                    Object lastArg = param.args[param.args.length - 1];
+                    if (!(lastArg instanceof Integer)) return;
+                    int rowIndex = (Integer) lastArg;
 
-                    // Match ONLY actual recalled rows using the exact same extractJqlResultSet check
-                    // that already works 100% in ChildResultSetUtils!
-                    Object parentRs = extractJqlResultSet(param.args[4]);
-                    Map<Integer, RowOverrides> rowMap = (parentRs != null) ? restoredSets.get(parentRs) : null;
-                    boolean isRecalledRow = (rowMap != null && rowMap.containsKey(rowIndex))
-                            || isRowInRestoredWrapper(param.args[4], rowIndex);
-                    if (!isRecalledRow) return;
+                    // Locate the OrcaTempMessageList wrapper & MessageBuilder dynamically from args
+                    boolean isRecalledRow = false;
+                    Object msgBuilder = null;
+                    for (int i = 0; i < param.args.length - 1; i++) {
+                        Object arg = param.args[i];
+                        if (arg == null) continue;
+                        if (!isRecalledRow) {
+                            Object parentRs = extractJqlResultSet(arg);
+                            Map<Integer, RowOverrides> rowMap = (parentRs != null) ? restoredSets.get(parentRs) : null;
+                            if (rowMap != null && rowMap.containsKey(rowIndex)) {
+                                isRecalledRow = true;
+                            }
+                        }
+                        if (msgBuilder == null && hasFieldOfType(arg.getClass(), mrcCls)) {
+                            msgBuilder = arg;
+                        }
+                    }
+                    if (!isRecalledRow || msgBuilder == null) return;
 
                     try {
-                        Object existingCount = XposedHelpers.getObjectField(builder96I, "A0u");
-                        Object bannedCount = buildNativeBannedReactionsCount(cl, existingCount);
-                        if (bannedCount != null) {
-                            XposedHelpers.setObjectField(builder96I, "A0u", bannedCount);
+                        java.lang.reflect.Field fCount = findFieldOfType(msgBuilder.getClass(), mrcCls);
+                        if (fCount != null) {
+                            Object bannedCount = buildNativeBannedReactionsCount(cl, fCount.get(msgBuilder));
+                            if (bannedCount != null) fCount.set(msgBuilder, bannedCount);
                         }
-                        Object existingReactions = XposedHelpers.getObjectField(builder96I, "A0K");
-                        Object bannedReactions = buildNativeBannedMessageReactions(cl, existingReactions);
-                        if (bannedReactions != null) {
-                            XposedHelpers.setObjectField(builder96I, "A0K", bannedReactions);
+                        java.lang.reflect.Field fReact = findFieldOfType(msgBuilder.getClass(), mrCls);
+                        if (fReact != null) {
+                            Object bannedReactions = buildNativeBannedMessageReactions(cl, fReact.get(msgBuilder));
+                            if (bannedReactions != null) fReact.set(msgBuilder, bannedReactions);
                         }
-                        XposedBridge.log(MainHook.TAG + "Injected native 🚫 on X.96I (A0u + A0K) row=" + rowIndex);
                     } catch (Throwable t) {
-                        XposedBridge.log(MainHook.TAG + "X.7fm.A04 set reactions error: " + t);
+                        XposedBridge.log(MainHook.TAG + "ReactionBinder set error: " + t);
                     }
                 }
             });
-            XposedBridge.log(MainHook.TAG + "Hooked X.7fm.A04 -> X.96I.A0u for native 🚫 reaction pill");
+            XposedBridge.log(MainHook.TAG + "Hooked " + DexResolver.reactionBinderClass + "." + DexResolver.reactionBinderMethod);
         } catch (Throwable t) {
-            XposedBridge.log(MainHook.TAG + "Skip X.7fm.A04 hook: " + t);
+            XposedBridge.log(MainHook.TAG + "Skip reactionBinder hook: " + t);
         }
 
         // 2b. Hook ChildResultSetUtils.A00..A05 to persist & restore attachment JQLResultSets across restarts!
@@ -529,18 +543,19 @@ public final class AntiRecallHook {
                         Map<Integer, RowOverrides> rowMap = restoredSets.get(parentRs);
                         RowOverrides ov = (rowMap != null) ? rowMap.get(rowIdx) : null;
                         if (ov != null) {
-                            // For A03 (native reactions X.7Fl), inject our native "🚫" reaction wrapper!
-                            if ("A03".equals(mName) && (child == null || !isNonEmptyResultSet(extractJqlResultSet(child)))) {
+                            // For auto-resolved reaction child method (590: A03), inject native "🚫" wrapper!
+                            if (DexResolver.childReactionMethod.equals(mName)
+                                    && (child == null || !isNonEmptyResultSet(extractJqlResultSet(child)))) {
                                 Object bannedX7Fl = loadBannedReactionWrapper(cl);
                                 if (bannedX7Fl != null) {
                                     param.setResult(bannedX7Fl);
-                                    XposedBridge.log(MainHook.TAG + "Injected native 🚫 X.7Fl via ChildResultSetUtils.A03 for " + msgId);
+                                    XposedBridge.log(MainHook.TAG + "Injected native 🚫 via ChildResultSetUtils." + mName + " for " + msgId);
                                     return;
                                 }
                             }
 
-                            // For A01/A00 (attachments), restore saved attachment OR strip fake "deleted message" attachment!
-                            if ("A01".equals(mName) || "A00".equals(mName)) {
+                            // For auto-resolved attachment child method (590: A01/A00), restore or strip fake tombstone!
+                            if (DexResolver.childAttachMethod.equals(mName) || "A00".equals(mName)) {
                                 String srcId = ov.sourceMsgId != null ? ov.sourceMsgId : tombstoneToSource.get(msgId);
                                 if (srcId != null) {
                                     String srcKey = srcId + ":cu_" + mName;
@@ -569,7 +584,7 @@ public final class AntiRecallHook {
                             if (innerJql != null && isNonEmptyResultSet(innerJql)) {
                                 savedChildResultSets.put(key, child);
                                 persistWrappedJqlToDisk(key, innerJql, child.getClass().getName());
-                                if ("A03".equals(mName)) {
+                                if (DexResolver.childReactionMethod.equals(mName)) {
                                     saveBannedReactionTemplateIfMissing(innerJql, child.getClass().getName());
                                 }
                             }
@@ -913,6 +928,24 @@ public final class AntiRecallHook {
         } catch (Throwable ignored) {
         }
         return ov;
+    }
+
+    private static boolean hasFieldOfType(Class<?> cls, Class<?> targetType) {
+        return findFieldOfType(cls, targetType) != null;
+    }
+
+    private static java.lang.reflect.Field findFieldOfType(Class<?> cls, Class<?> targetType) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (f.getType() == targetType) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
     }
 
     private static boolean hasRecalledMessageIdField(Object obj) {
@@ -1263,37 +1296,84 @@ public final class AntiRecallHook {
         }
     }
 
+    private static Object findFbEmojiEnum(Class<?> enumCls) {
+        Object[] consts = enumCls.getEnumConstants();
+        if (consts == null || consts.length == 0) return null;
+        for (Object c : consts) {
+            if (c instanceof Enum && "FB_EMOJI".equals(((Enum<?>) c).name())) {
+                return c;
+            }
+        }
+        return consts.length > 2 ? consts[2] : consts[0];
+    }
+
     private static Object buildNativeBannedMessageReactions(ClassLoader cl, Object existingReactions) {
         try {
-            Class<?> enum2qtCls = XposedHelpers.findClass("X.2qt", cl);
-            Object[] enumConsts = enum2qtCls.getEnumConstants();
-            Object emojiType = (enumConsts != null && enumConsts.length > 2) ? enumConsts[2] : null;
+            // Dynamically discover X.2qt (Reaction enum) from Reaction.<init>(Enum, String)
+            Class<?> reactionCls = XposedHelpers.findClass(
+                    "com.facebook.xapp.messaging.reactions.model.Reaction", cl);
+            Class<?> reactionEnumCls = null;
+            for (Constructor<?> c : reactionCls.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length == 2 && pt[0].isEnum() && pt[1] == String.class) {
+                    reactionEnumCls = pt[0];
+                    break;
+                }
+            }
+            if (reactionEnumCls == null) return existingReactions;
+            Object emojiType = findFbEmojiEnum(reactionEnumCls);
 
-            Class<?> enum1DoCls = XposedHelpers.findClass("X.1Do", cl);
-            Object[] userTypes = enum1DoCls.getEnumConstants();
-            Object fbUserType = (userTypes != null && userTypes.length > 0) ? userTypes[0] : null;
-
+            // Dynamically discover UserKey enum from UserKey.<init>(Enum, String)
             Class<?> userKeyCls = XposedHelpers.findClass("com.facebook.user.model.UserKey", cl);
-            Constructor<?> ukCtor = userKeyCls.getDeclaredConstructor(enum1DoCls, String.class);
+            Class<?> userEnumCls = null;
+            Constructor<?> ukCtor = null;
+            for (Constructor<?> c : userKeyCls.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length == 2 && pt[0].isEnum() && pt[1] == String.class) {
+                    userEnumCls = pt[0];
+                    ukCtor = c;
+                    break;
+                }
+            }
+            if (ukCtor == null) return existingReactions;
+            Object[] userTypes = userEnumCls.getEnumConstants();
+            Object fbUserType = (userTypes != null && userTypes.length > 0) ? userTypes[0] : null;
             ukCtor.setAccessible(true);
             Object uk = ukCtor.newInstance(fbUserType, "0");
 
             Class<?> rmdCls = XposedHelpers.findClass("com.facebook.messaging.model.messages.ReactionMetaData", cl);
             Constructor<?> rmdCtor = rmdCls.getDeclaredConstructor(
-                    userKeyCls, enum2qtCls, String.class, String.class, long.class);
+                    userKeyCls, reactionEnumCls, String.class, String.class, long.class);
             rmdCtor.setAccessible(true);
             Object rmd = rmdCtor.newInstance(uk, emojiType, "🚫", null, System.currentTimeMillis());
 
+            // Dynamically find ImmutableListMultimap static (Object, Object) -> ImmutableListMultimap
             Class<?> ilmCls = XposedHelpers.findClass("com.google.common.collect.ImmutableListMultimap", cl);
-            // Bytecode-verified: ImmutableListMultimap.of(Object, Object) is obfuscated as A03(Object, Object)
-            Method ofMethod = ilmCls.getMethod("A03", Object.class, Object.class);
+            Method ofMethod = null;
+            for (Method m : ilmCls.getDeclaredMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        && m.getReturnType() == ilmCls
+                        && m.getParameterTypes().length == 2
+                        && m.getParameterTypes()[0] == Object.class
+                        && m.getParameterTypes()[1] == Object.class) {
+                    ofMethod = m;
+                    break;
+                }
+            }
+            if (ofMethod == null) return existingReactions;
+            ofMethod.setAccessible(true);
             Object multimap = ofMethod.invoke(null, "🚫", rmd);
 
+            // Dynamically find MessageReactions non-Parcel 1-arg constructor
             Class<?> mrCls = XposedHelpers.findClass("com.facebook.messaging.model.messages.MessageReactions", cl);
-            Class<?> i8mq = XposedHelpers.findClass("X.8MQ", cl);
-            Constructor<?> mrCtor = mrCls.getDeclaredConstructor(i8mq);
-            mrCtor.setAccessible(true);
-            return mrCtor.newInstance(multimap);
+            for (Constructor<?> c : mrCls.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length == 1 && pt[0].isInstance(multimap)) {
+                    c.setAccessible(true);
+                    return c.newInstance(multimap);
+                }
+            }
+            return existingReactions;
         } catch (Throwable t) {
             XposedBridge.log(MainHook.TAG + "buildNativeBannedMessageReactions error: " + t);
             return existingReactions;
@@ -1417,14 +1497,19 @@ public final class AntiRecallHook {
         try {
             Class<?> reactionCls = XposedHelpers.findClass(
                     "com.facebook.xapp.messaging.reactions.model.Reaction", cl);
-            Class<?> enum2qtCls = XposedHelpers.findClass("X.2qt", cl);
-            Object[] enumConsts = enum2qtCls.getEnumConstants();
-            // Bytecode-verified X.2qt enum: [0]=NONE, [1]=SUPER_REACT, [2]=FB_EMOJI, [3]=FB_NON_DEFAULT_EMOJI
-            Object emojiType = (enumConsts != null && enumConsts.length > 2) ? enumConsts[2] : null;
-
-            Constructor<?> reactionCtor = reactionCls.getDeclaredConstructor(enum2qtCls, String.class);
+            Constructor<?> reactionCtor = null;
+            Class<?> reactionEnumCls = null;
+            for (Constructor<?> c : reactionCls.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length == 2 && pt[0].isEnum() && pt[1] == String.class) {
+                    reactionCtor = c;
+                    reactionEnumCls = pt[0];
+                    break;
+                }
+            }
+            if (reactionCtor == null) return existingMrc;
             reactionCtor.setAccessible(true);
-            Object bannedReaction = reactionCtor.newInstance(emojiType, "🚫");
+            Object bannedReaction = reactionCtor.newInstance(findFbEmojiEnum(reactionEnumCls), "🚫");
 
             Class<?> mrcItemCls = XposedHelpers.findClass(
                     "com.facebook.xapp.messaging.reactions.multi.model.MessageReactionCount", cl);
@@ -1434,31 +1519,48 @@ public final class AntiRecallHook {
             Object bannedItem = itemCtor.newInstance(
                     bannedReaction, "🚫", null, 1, System.currentTimeMillis(), false);
 
+            Class<?> immListCls = XposedHelpers.findClass("com.google.common.collect.ImmutableList", cl);
             List<Object> newList = new ArrayList<>();
             long totalCount = 1L;
             if (existingMrc != null) {
-                Object existingList = XposedHelpers.getObjectField(existingMrc, "A01");
-                if (existingList instanceof Iterable) {
-                    for (Object item : (Iterable<?>) existingList) {
-                        newList.add(item);
+                java.lang.reflect.Field fList = findFieldOfType(existingMrc.getClass(), immListCls);
+                if (fList != null) {
+                    Object existingList = fList.get(existingMrc);
+                    if (existingList instanceof Iterable) {
+                        for (Object item : (Iterable<?>) existingList) newList.add(item);
                     }
                 }
-                totalCount = XposedHelpers.getLongField(existingMrc, "A00") + 1L;
+                java.lang.reflect.Field fCnt = findFieldOfType(existingMrc.getClass(), long.class);
+                if (fCnt != null) totalCount = fCnt.getLong(existingMrc) + 1L;
             }
             newList.add(bannedItem);
 
-            Class<?> immListCls = XposedHelpers.findClass("com.google.common.collect.ImmutableList", cl);
             Method copyOf = immListCls.getMethod("copyOf", java.util.Collection.class);
             Object imm = copyOf.invoke(null, newList);
 
-            Class<?> builderCls = XposedHelpers.findClass("X.9Lx", cl);
-            Object builder = builderCls.getDeclaredConstructor().newInstance();
-            XposedHelpers.setObjectField(builder, "A01", imm);
-            XposedHelpers.setLongField(builder, "A00", totalCount);
-
+            // Dynamically find MessageReactionsCount's non-Parcel 1-arg builder constructor
             Class<?> mrcCls = XposedHelpers.findClass(
                     "com.facebook.xapp.messaging.reactions.multi.model.MessageReactionsCount", cl);
-            Constructor<?> mrcCtor = mrcCls.getDeclaredConstructor(builderCls);
+            Constructor<?> mrcCtor = null;
+            Class<?> builderCls = null;
+            for (Constructor<?> c : mrcCls.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length == 1 && !pt[0].getName().equals("android.os.Parcel")) {
+                    mrcCtor = c;
+                    builderCls = pt[0];
+                    break;
+                }
+            }
+            if (mrcCtor == null || builderCls == null) return existingMrc;
+
+            Constructor<?> bCtor = builderCls.getDeclaredConstructor();
+            bCtor.setAccessible(true);
+            Object builder = bCtor.newInstance();
+            java.lang.reflect.Field bList = findFieldOfType(builderCls, immListCls);
+            if (bList != null) bList.set(builder, imm);
+            java.lang.reflect.Field bCnt = findFieldOfType(builderCls, long.class);
+            if (bCnt != null) bCnt.setLong(builder, totalCount);
+
             mrcCtor.setAccessible(true);
             return mrcCtor.newInstance(builder);
         } catch (Throwable t) {
