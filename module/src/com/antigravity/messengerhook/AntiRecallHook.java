@@ -176,7 +176,11 @@ public final class AntiRecallHook {
                     Iterator<String> it = i.keys();
                     while (it.hasNext()) {
                         String k = it.next();
-                        o.intOverrides.put(Integer.parseInt(k), i.optInt(k));
+                        int col = Integer.parseInt(k);
+                        int val = i.optInt(k);
+                        // Never restore col 10 (send_status) to 0 (SENDING/spinner); upgrade to 3 (SENT)!
+                        if (col == 10 && val == 0) val = 3;
+                        o.intOverrides.put(col, val);
                     }
                 }
                 JSONObject b = root.optJSONObject("b");
@@ -1133,6 +1137,8 @@ public final class AntiRecallHook {
                     String k = it.next();
                     int c = Integer.parseInt(k);
                     int oldIv = ints.optInt(k);
+                    // Never restore col 10 (send_status) to 0 (SENDING/uploading spinner); use 3 (SENT)!
+                    if (c == 10 && oldIv == 0) oldIv = 3;
                     Integer curIv = safeGetInt(rs, row, c);
                     if (curIv != null && curIv.intValue() != oldIv) {
                         ov.intOverrides.put(c, oldIv);
