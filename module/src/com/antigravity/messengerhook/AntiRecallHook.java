@@ -1475,6 +1475,69 @@ public final class AntiRecallHook {
         }
     }
 
+    // Lightweight background executor for caching Open/Group photo URLs locally before CDN revokes them
+    private static final java.util.concurrent.ExecutorService mediaCacheExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private static java.io.File getLocalMediaFile(String key) {
+        if (appContext == null || key == null) return null;
+        java.io.File dir = new java.io.File(appContext.getFilesDir(), "ag_media");
+        if (!dir.exists()) dir.mkdirs();
+        String safe = key.replaceAll("[^a-zA-Z0-9._-]", "_");
+        return new java.io.File(dir, safe + ".img");
+    }
+
+    private static void cacheImageUrlsAsync(final String key, final Object[] objs) {
+        if (objs == null || appContext == null) return;
+        String firstImageUrl = null;
+        for (Object o : objs) {
+            if (o instanceof String) {
+                String s = (String) o;
+                if ((s.startsWith("https://scontent") || s.startsWith("https://lookaside"))
+                        && !s.contains("p160x160")) {
+                    firstImageUrl = s;
+                    break;
+                }
+            }
+        }
+        if (firstImageUrl == null) return;
+        final java.io.File outFile = getLocalMediaFile(key);
+        if (outFile == null || outFile.exists()) return;
+        final String urlToFetch = firstImageUrl;
+        mediaCacheExecutor.execute(() -> {
+            java.net.HttpURLConnection conn = null;
+            try {
+                if (outFile.exists()) return;
+                conn = (java.net.HttpURLConnection) new java.net.URL(urlToFetch).openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(8000);
+                conn.setRequestMethod("GET");
+                if (conn.getResponseCode() == 200) {
+                    int len = conn.getContentLength();
+                    if (len > 8 * 1024 * 1024) return; // skip >8MB
+                    java.io.File tmp = new java.io.File(outFile.getAbsolutePath() + ".tmp");
+                    try (java.io.InputStream is = conn.getInputStream();
+                         java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                        byte[] buf = new byte[8192];
+                        int n, total = 0;
+                        while ((n = is.read(buf)) > 0 && total < 8 * 1024 * 1024) {
+                            fos.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    if (tmp.length() > 0) {
+                        tmp.renameTo(outFile);
+                    } else {
+                        tmp.delete();
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
     private static void persistWrappedJqlToDisk(String key, Object jqlRs, String wrapperClassName) {
         try {
             java.io.File f = getAttachmentCacheFile(key);
@@ -1543,6 +1606,10 @@ public final class AntiRecallHook {
                 oos.writeObject(nulls);
                 oos.writeObject(safeObjs);
             }
+            // Proactively cache remote CDN image locally before sender recalls & revokes the URL!
+            if (key.contains(":cu_A01") || key.contains(":cu_A00")) {
+                cacheImageUrlsAsync(key, safeObjs);
+            }
             XposedBridge.log(MainHook.TAG + "Persisted media attachment to disk: " + key + " (" + wrapperClassName + ")");
         } catch (Throwable t) {
             XposedBridge.log(MainHook.TAG + "persistWrappedJqlToDisk error: " + t);
@@ -1573,6 +1640,21 @@ public final class AntiRecallHook {
                 boolean[] bools = (boolean[]) ois.readObject();
                 boolean[] nulls = (boolean[]) ois.readObject();
                 Object[] objs = (Object[]) ois.readObject();
+
+                // If we cached the image locally before CDN URL revocation, rewrite expired https:// URLs to file://
+                java.io.File localImg = getLocalMediaFile(key);
+                if (objs != null && localImg != null && localImg.exists() && localImg.length() > 0) {
+                    String localUri = "file://" + localImg.getAbsolutePath();
+                    for (int i = 0; i < objs.length; i++) {
+                        if (objs[i] instanceof String) {
+                            String s = (String) objs[i];
+                            if (s.startsWith("https://scontent") || s.startsWith("https://lookaside")
+                                    || s.startsWith("/messaging/lightspeed/media_fallback/")) {
+                                objs[i] = localUri;
+                            }
+                        }
+                    }
+                }
 
                 Class<?> jqlCls = XposedHelpers.findClass("com.facebook.msys.mci.JQLResultSet", cl);
                 Constructor<?> ctor = jqlCls.getDeclaredConstructor(
@@ -1776,6 +1858,21 @@ public final class AntiRecallHook {
                 boolean[] bools = (boolean[]) ois.readObject();
                 boolean[] nulls = (boolean[]) ois.readObject();
                 Object[] objs = (Object[]) ois.readObject();
+
+                // If we cached the image locally before CDN URL revocation, rewrite expired https:// URLs to file://
+                java.io.File localImg = getLocalMediaFile(key);
+                if (objs != null && localImg != null && localImg.exists() && localImg.length() > 0) {
+                    String localUri = "file://" + localImg.getAbsolutePath();
+                    for (int i = 0; i < objs.length; i++) {
+                        if (objs[i] instanceof String) {
+                            String s = (String) objs[i];
+                            if (s.startsWith("https://scontent") || s.startsWith("https://lookaside")
+                                    || s.startsWith("/messaging/lightspeed/media_fallback/")) {
+                                objs[i] = localUri;
+                            }
+                        }
+                    }
+                }
 
                 Class<?> jqlCls = XposedHelpers.findClass("com.facebook.msys.mci.JQLResultSet", cl);
                 Constructor<?> ctor = jqlCls.getDeclaredConstructor(
