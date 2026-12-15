@@ -44,6 +44,8 @@ public final class DexResolver {
     public static volatile String reactionBinderMethod = "A04";
     public static volatile String childAttachMethod = "A01";
     public static volatile String childReactionMethod = "A03";
+    public static volatile String visualMsgOpenedClass = "X.9rV";
+    public static volatile String visualMsgOpenedMethod = "Fpp";
 
     public static volatile String lastStatus = "使用預設映射 (590.0.0.61.199)";
     private static volatile boolean initialized = false;
@@ -84,6 +86,8 @@ public final class DexResolver {
         if (found.containsKey("reactionBinderMethod")) reactionBinderMethod = found.get("reactionBinderMethod");
         if (found.containsKey("childAttachMethod")) childAttachMethod = found.get("childAttachMethod");
         if (found.containsKey("childReactionMethod")) childReactionMethod = found.get("childReactionMethod");
+        if (found.containsKey("visualMsgOpenedClass")) visualMsgOpenedClass = found.get("visualMsgOpenedClass");
+        if (found.containsKey("visualMsgOpenedMethod")) visualMsgOpenedMethod = found.get("visualMsgOpenedMethod");
 
         if (cacheFile != null) {
             saveToFileCache(cacheFile, fingerprint);
@@ -122,6 +126,8 @@ public final class DexResolver {
             reactionBinderMethod = p.getProperty("reactionBinderMethod", reactionBinderMethod);
             childAttachMethod = p.getProperty("childAttachMethod", childAttachMethod);
             childReactionMethod = p.getProperty("childReactionMethod", childReactionMethod);
+            visualMsgOpenedClass = p.getProperty("visualMsgOpenedClass", visualMsgOpenedClass);
+            visualMsgOpenedMethod = p.getProperty("visualMsgOpenedMethod", visualMsgOpenedMethod);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -144,6 +150,8 @@ public final class DexResolver {
             p.setProperty("reactionBinderMethod", reactionBinderMethod);
             p.setProperty("childAttachMethod", childAttachMethod);
             p.setProperty("childReactionMethod", childReactionMethod);
+            p.setProperty("visualMsgOpenedClass", visualMsgOpenedClass);
+            p.setProperty("visualMsgOpenedMethod", visualMsgOpenedMethod);
             try (java.io.FileOutputStream fos = new java.io.FileOutputStream(cacheFile)) {
                 p.store(fos, "Facebook-messenger-enchant DexResolver cache");
             }
@@ -159,8 +167,8 @@ public final class DexResolver {
                 ZipEntry e = entries.nextElement();
                 String name = e.getName();
                 if (!name.startsWith("classes") || !name.endsWith(".dex")) continue;
-                // Stop early if all 10 targets are resolved
-                if (found.size() >= 10) break;
+                // Stop early if all 12 targets are resolved
+                if (found.size() >= 12) break;
 
                 byte[] dex = readEntry(zf, e);
                 if (dex != null && dex.length > 112) {
@@ -212,6 +220,7 @@ public final class DexResolver {
         int idxNativeReactSummary = -1;
         int idxNativeReactList = -1;
         int idxMailboxCbType = -1;
+        int idxVisualOpened = -1;
 
         String[] strings = new String[strIdsSize];
         for (int i = 0; i < strIdsSize; i++) {
@@ -233,6 +242,7 @@ public final class DexResolver {
             else if (s.equals("getOrcaTempMessageReactionsSummaryFromOrcaTempMessageListNative")) idxNativeReactSummary = i;
             else if (s.equals("getOrcaTempMessageReactionListFromOrcaTempMessageListNative")) idxNativeReactList = i;
             else if (s.equals("Lcom/facebook/msys/mca/MailboxCallback;")) idxMailboxCbType = i;
+            else if (s.equals("sendVisualMessageOpened")) idxVisualOpened = i;
         }
 
         // Skip this DEX completely if it contains NONE of our anchors! (~20ms fast path)
@@ -242,8 +252,9 @@ public final class DexResolver {
                 && idxMrcType != -1 && idxNativeReactSummary != -1;
         boolean wantChildUtils = (!found.containsKey("childAttachMethod") || !found.containsKey("childReactionMethod"))
                 && idxChildUtilsType != -1 && (idxNativeAttach != -1 || idxNativeReactList != -1 || idxNativeReactSummary != -1);
+        boolean wantVisualOpened = !found.containsKey("visualMsgOpenedClass") && idxVisualOpened != -1;
 
-        if (!wantMarkRead && !wantMarkReadId && !wantReactionBinder && !wantChildUtils) {
+        if (!wantMarkRead && !wantMarkReadId && !wantReactionBinder && !wantChildUtils && !wantVisualOpened) {
             return;
         }
 
@@ -305,7 +316,7 @@ public final class DexResolver {
             boolean isChildUtilsClass = clsDesc.equals("Lcom/facebook/messenger/orca/ChildResultSetUtils;");
             boolean isMailboxFeatureSub = superDesc.equals("Lcom/facebook/msys/mca/MailboxFeature;");
 
-            if (!isChildUtilsClass && !isMailboxFeatureSub && !wantMarkReadId && !wantReactionBinder) {
+            if (!isChildUtilsClass && !isMailboxFeatureSub && !wantMarkReadId && !wantReactionBinder && !wantVisualOpened) {
                 continue;
             }
 
@@ -336,6 +347,7 @@ public final class DexResolver {
                     boolean hitMrcInit = false;
                     boolean hitNativeAttach = false;
                     boolean hitNativeReact = false;
+                    boolean hitVisualOpenedStr = false;
                     int hitSubmitCbMid = -1;
 
                     for (int j = 0; j < insnsSize; j++) {
@@ -345,11 +357,13 @@ public final class DexResolver {
                             int sidx = bb.getShort(insnsStart + (j + 1) * 2) & 0xFFFF;
                             if (wantMarkRead && sidx == idxMarkAsRead) hitMarkReadStr = true;
                             if (wantMarkReadId && sidx == idxMarkAsReadId) hitMarkReadIdStr = true;
+                            if (wantVisualOpened && sidx == idxVisualOpened) hitVisualOpenedStr = true;
                         } else if (op == 0x1b && j + 2 < insnsSize) { // const-string/jumbo
                             int sidx = (bb.getShort(insnsStart + (j + 1) * 2) & 0xFFFF)
                                     | ((bb.getShort(insnsStart + (j + 2) * 2) & 0xFFFF) << 16);
                             if (wantMarkRead && sidx == idxMarkAsRead) hitMarkReadStr = true;
                             if (wantMarkReadId && sidx == idxMarkAsReadId) hitMarkReadIdStr = true;
+                            if (wantVisualOpened && sidx == idxVisualOpened) hitVisualOpenedStr = true;
                         } else if ((op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78)) {
                             if (j + 1 < insnsSize) {
                                 int callMid = bb.getShort(insnsStart + (j + 1) * 2) & 0xFFFF;
@@ -390,6 +404,11 @@ public final class DexResolver {
                     if (hitMrcInit && hitNativeReact && !found.containsKey("reactionBinderClass")) {
                         found.put("reactionBinderClass", descToJava(clsDesc));
                         found.put("reactionBinderMethod", mName);
+                    }
+
+                    if (hitVisualOpenedStr && !found.containsKey("visualMsgOpenedClass")) {
+                        found.put("visualMsgOpenedClass", descToJava(clsDesc));
+                        found.put("visualMsgOpenedMethod", mName);
                     }
 
                     if (isChildUtilsClass) {

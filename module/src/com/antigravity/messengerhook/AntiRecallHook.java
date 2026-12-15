@@ -660,7 +660,40 @@ public final class AntiRecallHook {
             XposedBridge.log(MainHook.TAG + "Skip X.VJQ.CYM hook: " + t);
         }
 
-        // 3. Block notification unsend retraction
+        // 3b. Block sendVisualMessageOpened (TAM/E2EE) & UpdateEphemeralMediaStateRemoteDataSource (Open)
+        //     so viewing a view-once photo NEVER marks it as "已查看" or expires it!
+        try {
+            Class<?> visualCls = XposedHelpers.findClass(DexResolver.visualMsgOpenedClass, cl);
+            XposedBridge.hookAllMethods(visualCls, DexResolver.visualMsgOpenedMethod, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (ModuleConfig.saveEphemeralEnabled) {
+                        param.setResult(null);
+                        XposedBridge.log(MainHook.TAG + "Blocked sendVisualMessageOpened (view-once photo preserved!)");
+                    }
+                }
+            });
+            XposedBridge.log(MainHook.TAG + "Hooked " + DexResolver.visualMsgOpenedClass + "." + DexResolver.visualMsgOpenedMethod);
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + "Skip visualMsgOpened hook: " + t);
+        }
+
+        try {
+            Class<?> remoteEphCls = XposedHelpers.findClass(
+                    "com.facebook.xapp.messaging.composer.broadcast.sdk.sender.viewonce.repo.remote.UpdateEphemeralMediaStateRemoteDataSource", cl);
+            XposedBridge.hookAllMethods(remoteEphCls, "A00", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (ModuleConfig.saveEphemeralEnabled) {
+                        param.setResult(null);
+                        XposedBridge.log(MainHook.TAG + "Blocked UpdateEphemeralMediaStateRemoteDataSource.A00");
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+
+        // 4. Block notification unsend retraction
         try {
             XposedHelpers.findAndHookMethod(
                     "com.facebook.messenger.notification.engine.MSGOpenPathRenderedNotification",
