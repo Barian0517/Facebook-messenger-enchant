@@ -763,10 +763,9 @@ public final class AntiRecallHook {
                 }
 
                 // Case E: View-Once / Ephemeral Photo (限時相片):
-                // Verified columns: col 82 == 8 (ephemeral media), col 25 == true (is_ephemeral),
-                // col 30 == duration (e.g. 86400), col 31 == ephemeral_type (1), col 32 == view_state (9).
-                // Convert to a permanent normal photo (col 82=0, col 25=false, col 30/31/32=0) so it can
-                // be viewed & saved anytime and never expires!
+                // Verified: col 32 == 9 means UNVIEWED/VIEWABLE, while 0/other means VIEWED/EXPIRED!
+                // Keep col 82/30/31/25 intact so Messenger opens the photo normally, and lock col 32 = 9
+                // (always viewable) while persisting & restoring cu_A01 on disk if cleared after viewing!
                 if (ModuleConfig.saveEphemeralEnabled) {
                     Integer ephType = safeGetInt(rs, r, 31);
                     Boolean isEph = safeGetBool(rs, r, 25);
@@ -775,14 +774,10 @@ public final class AntiRecallHook {
                             || Boolean.TRUE.equals(isEph)) {
                         RowOverrides ephOv = new RowOverrides(msgId);
                         ephOv.isEphemeralOnly = true;
-                        ephOv.intOverrides.put(COL_RENDER_TYPE, 0);
-                        ephOv.intOverrides.put(30, 0);
-                        ephOv.intOverrides.put(31, 0);
-                        ephOv.intOverrides.put(32, 0);
-                        ephOv.boolOverrides.put(25, Boolean.FALSE);
+                        // Lock view state to 9 (UNVIEWED / VIEWABLE) so it never turns into "已查看"!
+                        ephOv.intOverrides.put(32, 9);
                         if (rowRestores == null) rowRestores = new HashMap<>();
                         rowRestores.put(r, ephOv);
-                        XposedBridge.log(MainHook.TAG + "Preserved view-once/ephemeral photo as permanent: " + msgId);
                     }
                 }
             }
