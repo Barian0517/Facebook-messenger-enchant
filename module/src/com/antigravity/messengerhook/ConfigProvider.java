@@ -24,7 +24,6 @@ public class ConfigProvider extends ContentProvider {
     public static final String KEY_ANTI_READ = "anti_read";
     public static final String KEY_ANTI_RECALL = "anti_recall";
     public static final String KEY_SAVE_EPHEMERAL = "save_ephemeral";
-    public static final String KEY_UNLOCK_STICKERS = "unlock_stickers";
     public static final String KEY_SHOW_FLOAT = "show_float";
 
     private static final String PREFS_NAME = "ag_module_settings";
@@ -45,7 +44,6 @@ public class ConfigProvider extends ContentProvider {
             out.putBoolean(KEY_ANTI_READ, sp.getBoolean(KEY_ANTI_READ, true));
             out.putBoolean(KEY_ANTI_RECALL, sp.getBoolean(KEY_ANTI_RECALL, true));
             out.putBoolean(KEY_SAVE_EPHEMERAL, sp.getBoolean(KEY_SAVE_EPHEMERAL, true));
-            out.putBoolean(KEY_UNLOCK_STICKERS, sp.getBoolean(KEY_UNLOCK_STICKERS, true));
             out.putBoolean(KEY_SHOW_FLOAT, sp.getBoolean(KEY_SHOW_FLOAT, true));
             return out;
         } else if (METHOD_SET_CONFIG.equals(method) && extras != null) {
@@ -58,9 +56,6 @@ public class ConfigProvider extends ContentProvider {
             }
             if (extras.containsKey(KEY_SAVE_EPHEMERAL)) {
                 ed.putBoolean(KEY_SAVE_EPHEMERAL, extras.getBoolean(KEY_SAVE_EPHEMERAL, true));
-            }
-            if (extras.containsKey(KEY_UNLOCK_STICKERS)) {
-                ed.putBoolean(KEY_UNLOCK_STICKERS, extras.getBoolean(KEY_UNLOCK_STICKERS, true));
             }
             if (extras.containsKey(KEY_SHOW_FLOAT)) {
                 ed.putBoolean(KEY_SHOW_FLOAT, extras.getBoolean(KEY_SHOW_FLOAT, true));

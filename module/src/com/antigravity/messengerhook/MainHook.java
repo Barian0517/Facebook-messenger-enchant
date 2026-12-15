@@ -37,12 +37,6 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         try {
-            StickerUnlockHook.init(lpparam);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "StickerUnlockHook init error: " + t);
-        }
-
-        try {
             FloatingOverlayManager.init(lpparam);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "FloatingOverlayManager init error: " + t);

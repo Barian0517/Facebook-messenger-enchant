@@ -1338,6 +1338,50 @@ public final class AntiRecallHook {
         }
     }
 
+    /**
+     * Builds a clean 1-row native "🚫" reaction JQLResultSet wrapped in ChildResultSetUtils.<childReactionMethod>'s
+     * exact return type (e.g. X.7Fl), so "🚫" works out-of-the-box even on fresh installs or dual-app clones
+     * (user 999) before any reaction has ever been seen on disk!
+     */
+    private static Object synthesizeDefaultBannedReactionWrapper(ClassLoader cl) {
+        try {
+            Class<?> childUtilsCls = XposedHelpers.findClass("com.facebook.messenger.orca.ChildResultSetUtils", cl);
+            String wrapperClassName = null;
+            for (Method m : childUtilsCls.getDeclaredMethods()) {
+                if (DexResolver.childReactionMethod.equals(m.getName())) {
+                    wrapperClassName = m.getReturnType().getName();
+                    break;
+                }
+            }
+            if (wrapperClassName == null || wrapperClassName.isEmpty()) return null;
+
+            byte[] colTypes = new byte[]{-126, -123, 5, 1, -123, -123, -126, -126, 5, 5, 5, 2, -124, 2};
+            short[] valOff = new short[]{0, 0, 1, 0, 2, 1, 1, 2, 3, 4, 5, 3, 0, 4};
+            short[] nullOff = new short[]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2};
+            int[] ints = new int[]{0, 0};
+            long[] longs = new long[]{0L, 1000000000L, 0L, System.currentTimeMillis(), 0L};
+            boolean[] bools = new boolean[]{true};
+            boolean[] nulls = new boolean[]{false, true, false};
+            Object[] objs = new Object[]{"0", null, "🚫", "防撤回", "", ""};
+
+            Class<?> jqlCls = XposedHelpers.findClass("com.facebook.msys.mci.JQLResultSet", cl);
+            Constructor<?> ctor = jqlCls.getDeclaredConstructor(
+                    byte[].class, short[].class, short[].class, short[].class,
+                    short.class, short.class, short.class, short.class, short.class, short.class, short.class,
+                    int.class, int[].class, long[].class, double[].class,
+                    boolean[].class, boolean[].class, Object[].class, Map.class);
+            ctor.setAccessible(true);
+            Object jql = ctor.newInstance(
+                    colTypes, valOff, nullOff, null,
+                    (short) 14, (short) 2, (short) 5, (short) 0, (short) 1, (short) 3, (short) 6,
+                    1, ints, longs, null, bools, nulls, objs, null);
+            return instantiateResultSetWrapper(cl, wrapperClassName, jql);
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + "synthesizeDefaultBannedReactionWrapper error: " + t);
+            return null;
+        }
+    }
+
     private static void saveBannedReactionTemplateIfMissing(Object innerJql, String wrapperClassName) {
         try {
             java.io.File f = getAttachmentCacheFile("banned_reaction_a03_template");
@@ -1368,7 +1412,11 @@ public final class AntiRecallHook {
                     }
                 }
             }
-            if (f == null || !f.exists()) return null;
+            if (f == null || !f.exists()) {
+                // No captured reaction template on disk yet (e.g. fresh install or dual-app user 999):
+                // synthesize a clean 1-row native "🚫" reaction JQLResultSet wrapped in ChildResultSetUtils.A03's return type!
+                return synthesizeDefaultBannedReactionWrapper(cl);
+            }
 
             try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.FileInputStream(f))) {
                 String wrapperClassName = ois.readUTF();
@@ -1503,7 +1551,11 @@ public final class AntiRecallHook {
     private static Object loadWrappedJqlFromDisk(ClassLoader cl, String key) {
         try {
             java.io.File f = getAttachmentCacheFile(key);
-            if (f == null || !f.exists()) return null;
+            if (f == null || !f.exists()) {
+                // No captured reaction template on disk yet (e.g. fresh install or dual-app user 999):
+                // synthesize a clean 1-row native "🚫" reaction JQLResultSet wrapped in ChildResultSetUtils.A03's return type!
+                return synthesizeDefaultBannedReactionWrapper(cl);
+            }
             try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.FileInputStream(f))) {
                 String wrapperClassName = ois.readUTF();
                 byte[] colTypes = (byte[]) ois.readObject();
@@ -1707,7 +1759,11 @@ public final class AntiRecallHook {
     private static Object loadJqlResultSetFromDisk(ClassLoader cl, String key) {
         try {
             java.io.File f = getAttachmentCacheFile(key);
-            if (f == null || !f.exists()) return null;
+            if (f == null || !f.exists()) {
+                // No captured reaction template on disk yet (e.g. fresh install or dual-app user 999):
+                // synthesize a clean 1-row native "🚫" reaction JQLResultSet wrapped in ChildResultSetUtils.A03's return type!
+                return synthesizeDefaultBannedReactionWrapper(cl);
+            }
             try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.FileInputStream(f))) {
                 byte[] colTypes = (byte[]) ois.readObject();
                 short[] valOff = (short[]) ois.readObject();
