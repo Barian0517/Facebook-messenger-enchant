@@ -801,8 +801,11 @@ public final class AntiRecallHook {
                     continue;
                 }
 
-                // Case B: Recalled tombstone row (e.g. "夢已收回 1 則訊息")
-                if (isUnsentPlaceholder(text)) {
+                // Case B: Recalled tombstone row (matches EITHER tombstone placeholder text
+                // OR col 23 isUnsent == true, so it works regardless of language or null text!)
+                Integer renderType = (sch.renderTypeCol >= 0) ? safeGetInt(rs, r, sch.renderTypeCol) : null;
+                Boolean isUnsentFlag = (sch.tamUnsentCol >= 0) ? safeGetBool(rs, r, sch.tamUnsentCol) : null;
+                if (isUnsentPlaceholder(text) || Boolean.TRUE.equals(isUnsentFlag)) {
                     MessageDatabaseHelper.SavedMessage source = (existing != null && !existing.isRecalled)
                             ? existing
                             : findMatchingSourceForTombstone(db, msgId, threadId);
@@ -829,8 +832,6 @@ public final class AntiRecallHook {
                 }
 
                 // Case C: Normal user message (skip ONLY renderType == 1 admin/system notices)
-                Integer renderType = (sch.renderTypeCol >= 0) ? safeGetInt(rs, r, sch.renderTypeCol) : null;
-                Boolean isUnsentFlag = (sch.tamUnsentCol >= 0) ? safeGetBool(rs, r, sch.tamUnsentCol) : null;
                 if (existing == null && (renderType == null || renderType != 1) && !Boolean.TRUE.equals(isUnsentFlag)) {
                     String snap = buildRowSnapshot(rs, r, colCount, sch);
                     String saveText = (text != null && !text.isEmpty()) ? text : "[媒體/貼圖/語音]";
