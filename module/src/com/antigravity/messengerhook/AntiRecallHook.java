@@ -1475,67 +1475,74 @@ public final class AntiRecallHook {
         }
     }
 
-    // Lightweight background executor for caching Open/Group photo URLs locally before CDN revokes them
+    // Background executor for locally caching ALL remote media (photos, stickers, voice/audio, videos)
     private static final java.util.concurrent.ExecutorService mediaCacheExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+            java.util.concurrent.Executors.newFixedThreadPool(2);
 
-    private static java.io.File getLocalMediaFile(String key) {
-        if (appContext == null || key == null) return null;
+    private static java.io.File getLocalMediaFileForUrl(String key, String url) {
+        if (appContext == null || key == null || url == null) return null;
         java.io.File dir = new java.io.File(appContext.getFilesDir(), "ag_media");
         if (!dir.exists()) dir.mkdirs();
         String safe = key.replaceAll("[^a-zA-Z0-9._-]", "_");
-        return new java.io.File(dir, safe + ".img");
+        String hash = Integer.toHexString(url.hashCode());
+        return new java.io.File(dir, safe + "_" + hash + ".dat");
     }
 
-    private static void cacheImageUrlsAsync(final String key, final Object[] objs) {
+    private static boolean isCacheableMediaUrl(String s) {
+        if (s == null || !s.startsWith("https://")) return false;
+        // Skip small 160x160 profile avatars
+        if (s.contains("p160x160") || s.contains("s160x160")) return false;
+        return s.contains("fbcdn.net") || s.contains("fbsbx.com")
+                || s.contains("scontent") || s.contains("lookaside");
+    }
+
+    private static void cacheAllMediaUrlsAsync(final String key, final Object[] objs) {
         if (objs == null || appContext == null) return;
-        String firstImageUrl = null;
+        java.util.Set<String> urls = new java.util.HashSet<>();
         for (Object o : objs) {
             if (o instanceof String) {
                 String s = (String) o;
-                if ((s.startsWith("https://scontent") || s.startsWith("https://lookaside"))
-                        && !s.contains("p160x160")) {
-                    firstImageUrl = s;
-                    break;
+                if (isCacheableMediaUrl(s)) {
+                    urls.add(s);
                 }
             }
         }
-        if (firstImageUrl == null) return;
-        final java.io.File outFile = getLocalMediaFile(key);
-        if (outFile == null || outFile.exists()) return;
-        final String urlToFetch = firstImageUrl;
-        mediaCacheExecutor.execute(() -> {
-            java.net.HttpURLConnection conn = null;
-            try {
-                if (outFile.exists()) return;
-                conn = (java.net.HttpURLConnection) new java.net.URL(urlToFetch).openConnection();
-                conn.setConnectTimeout(6000);
-                conn.setReadTimeout(8000);
-                conn.setRequestMethod("GET");
-                if (conn.getResponseCode() == 200) {
-                    int len = conn.getContentLength();
-                    if (len > 8 * 1024 * 1024) return; // skip >8MB
-                    java.io.File tmp = new java.io.File(outFile.getAbsolutePath() + ".tmp");
-                    try (java.io.InputStream is = conn.getInputStream();
-                         java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
-                        byte[] buf = new byte[8192];
-                        int n, total = 0;
-                        while ((n = is.read(buf)) > 0 && total < 8 * 1024 * 1024) {
-                            fos.write(buf, 0, n);
-                            total += n;
+        for (final String urlToFetch : urls) {
+            final java.io.File outFile = getLocalMediaFileForUrl(key, urlToFetch);
+            if (outFile == null || outFile.exists()) continue;
+            mediaCacheExecutor.execute(() -> {
+                java.net.HttpURLConnection conn = null;
+                try {
+                    if (outFile.exists()) return;
+                    conn = (java.net.HttpURLConnection) new java.net.URL(urlToFetch).openConnection();
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(12000);
+                    conn.setRequestMethod("GET");
+                    if (conn.getResponseCode() == 200) {
+                        int len = conn.getContentLength();
+                        if (len > 20 * 1024 * 1024) return; // cap at 20MB per file
+                        java.io.File tmp = new java.io.File(outFile.getAbsolutePath() + ".tmp");
+                        try (java.io.InputStream is = conn.getInputStream();
+                             java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                            byte[] buf = new byte[16384];
+                            int n, total = 0;
+                            while ((n = is.read(buf)) > 0 && total < 20 * 1024 * 1024) {
+                                fos.write(buf, 0, n);
+                                total += n;
+                            }
+                        }
+                        if (tmp.length() > 0) {
+                            tmp.renameTo(outFile);
+                        } else {
+                            tmp.delete();
                         }
                     }
-                    if (tmp.length() > 0) {
-                        tmp.renameTo(outFile);
-                    } else {
-                        tmp.delete();
-                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
-            } catch (Throwable ignored) {
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-        });
+            });
+        }
     }
 
     private static void persistWrappedJqlToDisk(String key, Object jqlRs, String wrapperClassName) {
@@ -1606,9 +1613,9 @@ public final class AntiRecallHook {
                 oos.writeObject(nulls);
                 oos.writeObject(safeObjs);
             }
-            // Proactively cache remote CDN image locally before sender recalls & revokes the URL!
+            // Proactively cache ALL remote media URLs (photos, stickers, voice/audio, videos) locally!
             if (key.contains(":cu_A01") || key.contains(":cu_A00")) {
-                cacheImageUrlsAsync(key, safeObjs);
+                cacheAllMediaUrlsAsync(key, safeObjs);
             }
             XposedBridge.log(MainHook.TAG + "Persisted media attachment to disk: " + key + " (" + wrapperClassName + ")");
         } catch (Throwable t) {
@@ -1641,16 +1648,26 @@ public final class AntiRecallHook {
                 boolean[] nulls = (boolean[]) ois.readObject();
                 Object[] objs = (Object[]) ois.readObject();
 
-                // If we cached the image locally before CDN URL revocation, rewrite expired https:// URLs to file://
-                java.io.File localImg = getLocalMediaFile(key);
-                if (objs != null && localImg != null && localImg.exists() && localImg.length() > 0) {
-                    String localUri = "file://" + localImg.getAbsolutePath();
+                // Rewrite each cached remote media URL (photo/sticker/voice/video) to its local file:// copy!
+                if (objs != null) {
+                    String fallbackLocalUri = null;
                     for (int i = 0; i < objs.length; i++) {
                         if (objs[i] instanceof String) {
                             String s = (String) objs[i];
-                            if (s.startsWith("https://scontent") || s.startsWith("https://lookaside")
-                                    || s.startsWith("/messaging/lightspeed/media_fallback/")) {
-                                objs[i] = localUri;
+                            if (isCacheableMediaUrl(s)) {
+                                java.io.File localF = getLocalMediaFileForUrl(key, s);
+                                if (localF != null && localF.exists() && localF.length() > 0) {
+                                    String localUri = "file://" + localF.getAbsolutePath();
+                                    objs[i] = localUri;
+                                    if (fallbackLocalUri == null) fallbackLocalUri = localUri;
+                                }
+                            }
+                        }
+                    }
+                    if (fallbackLocalUri != null) {
+                        for (int i = 0; i < objs.length; i++) {
+                            if (objs[i] instanceof String && ((String) objs[i]).startsWith("/messaging/lightspeed/media_fallback/")) {
+                                objs[i] = fallbackLocalUri;
                             }
                         }
                     }
@@ -1859,16 +1876,26 @@ public final class AntiRecallHook {
                 boolean[] nulls = (boolean[]) ois.readObject();
                 Object[] objs = (Object[]) ois.readObject();
 
-                // If we cached the image locally before CDN URL revocation, rewrite expired https:// URLs to file://
-                java.io.File localImg = getLocalMediaFile(key);
-                if (objs != null && localImg != null && localImg.exists() && localImg.length() > 0) {
-                    String localUri = "file://" + localImg.getAbsolutePath();
+                // Rewrite each cached remote media URL (photo/sticker/voice/video) to its local file:// copy!
+                if (objs != null) {
+                    String fallbackLocalUri = null;
                     for (int i = 0; i < objs.length; i++) {
                         if (objs[i] instanceof String) {
                             String s = (String) objs[i];
-                            if (s.startsWith("https://scontent") || s.startsWith("https://lookaside")
-                                    || s.startsWith("/messaging/lightspeed/media_fallback/")) {
-                                objs[i] = localUri;
+                            if (isCacheableMediaUrl(s)) {
+                                java.io.File localF = getLocalMediaFileForUrl(key, s);
+                                if (localF != null && localF.exists() && localF.length() > 0) {
+                                    String localUri = "file://" + localF.getAbsolutePath();
+                                    objs[i] = localUri;
+                                    if (fallbackLocalUri == null) fallbackLocalUri = localUri;
+                                }
+                            }
+                        }
+                    }
+                    if (fallbackLocalUri != null) {
+                        for (int i = 0; i < objs.length; i++) {
+                            if (objs[i] instanceof String && ((String) objs[i]).startsWith("/messaging/lightspeed/media_fallback/")) {
+                                objs[i] = fallbackLocalUri;
                             }
                         }
                     }
