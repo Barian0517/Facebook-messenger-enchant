@@ -1,0 +1,9 @@
+build/
+tools/
+analysis/
+*.apk
+*.dex
+*.db
+*.db-journal
+*.bin
+.DS_Store
