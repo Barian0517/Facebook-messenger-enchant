@@ -34,12 +34,56 @@ public final class AntiRecallHook {
 
     private static volatile Context appContext = null;
 
-    private static final int MSG_LIST_COL_COUNT = 124;
-    private static final int COL_MSG_ID = 19;
-    private static final int COL_SENDER = 33;
-    private static final int COL_TEXT = 70;
-    private static final int COL_THREAD_ID = 73;
-    private static final int COL_RENDER_TYPE = 82;
+    // Verified fast-path schema for Messenger 590.0.0.61.199 (colCount == 124)
+    private static final int VERIFIED_590_COL_COUNT = 124;
+
+    private static final class MessageListSchema {
+        final int colCount;
+        final int msgIdCol;
+        final int senderCol;
+        final int textCol;
+        final int threadIdCol;
+        final int renderTypeCol;     // 82 in 590 (-1 if unknown in future version)
+        final int openUnsentCol;     // 14 in 590
+        final int tamUnsentCol;      // 23 in 590
+        final int ephemeralFlagCol;  // 25 in 590
+        final int ephemeralTypeCol;  // 31 in 590
+        final int ephemeralStateCol; // 32 in 590
+        final int unsentTsCol;       // 79 in 590
+        final int stickerMetaCol;    // 101 in 590
+
+        MessageListSchema(int colCount, int msgIdCol, int senderCol, int textCol, int threadIdCol,
+                          int renderTypeCol, int openUnsentCol, int tamUnsentCol,
+                          int ephemeralFlagCol, int ephemeralTypeCol, int ephemeralStateCol,
+                          int unsentTsCol, int stickerMetaCol) {
+            this.colCount = colCount;
+            this.msgIdCol = msgIdCol;
+            this.senderCol = senderCol;
+            this.textCol = textCol;
+            this.threadIdCol = threadIdCol;
+            this.renderTypeCol = renderTypeCol;
+            this.openUnsentCol = openUnsentCol;
+            this.tamUnsentCol = tamUnsentCol;
+            this.ephemeralFlagCol = ephemeralFlagCol;
+            this.ephemeralTypeCol = ephemeralTypeCol;
+            this.ephemeralStateCol = ephemeralStateCol;
+            this.unsentTsCol = unsentTsCol;
+            this.stickerMetaCol = stickerMetaCol;
+        }
+    }
+
+    private static final MessageListSchema SCHEMA_590 = new MessageListSchema(
+            124, 19, 33, 70, 73, 82, 14, 23, 25, 31, 32, 79, 101);
+
+    // Maps colCount -> MessageListSchema (pre-populated with verified 590 schema; auto-discovers others!)
+    private static final Map<Integer, MessageListSchema> schemaByColCount =
+            Collections.synchronizedMap(new HashMap<>());
+    static {
+        schemaByColCount.put(VERIFIED_590_COL_COUNT, SCHEMA_590);
+    }
+
+    // Active schema reference for ChildResultSetUtils / getters
+    private static volatile MessageListSchema activeSchema = SCHEMA_590;
 
     // Maps JQLResultSet -> (row -> RowOverrides)
     private static final Map<Object, Map<Integer, RowOverrides>> restoredSets =
@@ -227,7 +271,7 @@ public final class AntiRecallHook {
                         if (ov.strOverrides.containsKey(col)) {
                             String val = ov.strOverrides.get(col);
                             // If this is the fallback media label, hide it when the live media attachment is cached
-                            if (col == COL_TEXT && "[已防撤回：圖片/影片/語音/貼圖]".equals(val) && hasCachedAttachment(ov.sourceMsgId)) {
+                            if (col == activeSchema.textCol && "[已防撤回：圖片/影片/語音/貼圖]".equals(val) && hasCachedAttachment(ov.sourceMsgId)) {
                                 param.setResult(null);
                             } else {
                                 param.setResult(val);
@@ -337,13 +381,14 @@ public final class AntiRecallHook {
                     if (!ModuleConfig.antiRecallEnabled) return;
                     Object rs = param.thisObject;
                     short colCount = XposedHelpers.getShortField(rs, "mColumnCount");
-                    if (colCount != MSG_LIST_COL_COUNT) return;
+                    MessageListSchema sch = schemaByColCount.get((int) colCount);
+                    if (sch == null) return;
 
                     int row = (Integer) param.args[0];
                     int col = (Integer) param.args[1];
                     Object child = param.getResult();
 
-                    String msgId = safeGetString(rs, row, COL_MSG_ID);
+                    String msgId = safeGetString(rs, row, sch.msgIdCol);
                     if (msgId != null && child != null && isNonEmptyResultSet(child)) {
                         String key = msgId + ":col:" + col;
                         savedChildResultSets.put(key, child);
@@ -414,9 +459,10 @@ public final class AntiRecallHook {
                     }
 
                     short colCount = XposedHelpers.getShortField(rs, "mColumnCount");
-                    if (colCount != MSG_LIST_COL_COUNT) return;
+                    MessageListSchema sch = schemaByColCount.get((int) colCount);
+                    if (sch == null) return;
 
-                    String msgId = safeGetString(rs, row, COL_MSG_ID);
+                    String msgId = safeGetString(rs, row, sch.msgIdCol);
                     if (msgId != null && child != null && isNonEmptyResultSet(child)) {
                         if (name != null && name.contains("attachment")) {
                             savedChildResultSets.put(msgId + ":" + name, child);
@@ -534,7 +580,10 @@ public final class AntiRecallHook {
 
                         Object parentRs = extractJqlResultSet(parentWrapper);
                         if (parentRs == null) return;
-                        String msgId = safeGetString(parentRs, rowIdx, COL_MSG_ID);
+                        short parentCols = XposedHelpers.getShortField(parentRs, "mColumnCount");
+                        MessageListSchema sch = schemaByColCount.get((int) parentCols);
+                        if (sch == null) sch = activeSchema;
+                        String msgId = safeGetString(parentRs, rowIdx, sch.msgIdCol);
                         if (msgId == null || msgId.isEmpty()) return;
 
                         Object child = param.getResult();
@@ -718,17 +767,28 @@ public final class AntiRecallHook {
         try {
             int rowCount = XposedHelpers.getIntField(rs, "mRowCount");
             short colCount = XposedHelpers.getShortField(rs, "mColumnCount");
-            if (rowCount <= 0 || colCount != MSG_LIST_COL_COUNT) return;
+            if (rowCount <= 0 || colCount < 90 || colCount > 210) return;
+
+            MessageListSchema sch = schemaByColCount.get((int) colCount);
+            if (sch == null) {
+                sch = autoDiscoverMessageListSchema(rs, rowCount, colCount);
+                if (sch == null) return;
+                schemaByColCount.put((int) colCount, sch);
+                XposedBridge.log(MainHook.TAG + "Auto-discovered OrcaTempMessageList schema for colCount="
+                        + colCount + " (msgId=" + sch.msgIdCol + ", sender=" + sch.senderCol
+                        + ", text=" + sch.textCol + ", threadId=" + sch.threadIdCol + ")");
+            }
+            activeSchema = sch;
 
             Map<Integer, RowOverrides> rowRestores = null;
 
             for (int r = 0; r < rowCount; r++) {
-                String msgId = safeGetString(rs, r, COL_MSG_ID);
+                String msgId = safeGetString(rs, r, sch.msgIdCol);
                 if (msgId == null || msgId.isEmpty()) continue;
 
-                String sender = safeGetString(rs, r, COL_SENDER);
-                String text = safeGetString(rs, r, COL_TEXT);
-                String threadId = safeGetString(rs, r, COL_THREAD_ID);
+                String sender = (sch.senderCol >= 0) ? safeGetString(rs, r, sch.senderCol) : "";
+                String text = (sch.textCol >= 0) ? safeGetString(rs, r, sch.textCol) : null;
+                String threadId = (sch.threadIdCol >= 0) ? safeGetString(rs, r, sch.threadIdCol) : "";
 
                 MessageDatabaseHelper.SavedMessage existing = db.getMessage(msgId);
 
@@ -742,8 +802,6 @@ public final class AntiRecallHook {
                 }
 
                 // Case B: Recalled tombstone row (e.g. "夢已收回 1 則訊息")
-                // Works for BOTH Open group chats (same mid.$... -> source = existing)
-                // AND TAM/E2EE chats (new numeric msgId -> findMatchingSourceForTombstone)!
                 if (isUnsentPlaceholder(text)) {
                     MessageDatabaseHelper.SavedMessage source = (existing != null && !existing.isRecalled)
                             ? existing
@@ -751,7 +809,7 @@ public final class AntiRecallHook {
                     if (source != null) {
                         String displayText = (source.text != null && !source.text.isEmpty()) ? source.text : "";
                         RowOverrides ov = buildRestoreOverridesFromSnapshot(
-                                rs, r, colCount, source.messageId, source.snapshot, displayText);
+                                rs, r, colCount, sch, source.messageId, source.snapshot, displayText);
                         tombstoneToSource.put(msgId, source.messageId);
                         recalledMessageIds.add(msgId);
                         recalledMessageIds.add(source.messageId);
@@ -770,20 +828,18 @@ public final class AntiRecallHook {
                     continue;
                 }
 
-                // Case C: Normal user message (skip ONLY col 82 == 1 admin/system notices)
-                Integer renderType = safeGetInt(rs, r, COL_RENDER_TYPE);
-                Boolean isUnsentFlag = safeGetBool(rs, r, 23);
+                // Case C: Normal user message (skip ONLY renderType == 1 admin/system notices)
+                Integer renderType = (sch.renderTypeCol >= 0) ? safeGetInt(rs, r, sch.renderTypeCol) : null;
+                Boolean isUnsentFlag = (sch.tamUnsentCol >= 0) ? safeGetBool(rs, r, sch.tamUnsentCol) : null;
                 if (existing == null && (renderType == null || renderType != 1) && !Boolean.TRUE.equals(isUnsentFlag)) {
-                    String snap = buildRowSnapshot(rs, r, colCount);
+                    String snap = buildRowSnapshot(rs, r, colCount, sch);
                     String saveText = (text != null && !text.isEmpty()) ? text : "[媒體/貼圖/語音]";
                     db.insertNormalIfAbsent(msgId, threadId, sender, saveText, snap);
                 } else if (existing != null && !existing.isRecalled
-                        && isInPlaceRecalled(rs, r, colCount, existing, text, renderType, isUnsentFlag)) {
-                    // Case D: In-place recall in Open / Group chat (same mid.$... changed unsent flag,
-                    // renderType, unsent timestamp, or cleared text/sticker metadata)
+                        && isInPlaceRecalled(rs, r, colCount, sch, existing, text, renderType, isUnsentFlag)) {
                     String displayText = (existing.text != null && !existing.text.equals("[媒體/貼圖/語音]")) ? existing.text : "";
                     RowOverrides ov = buildRestoreOverridesFromSnapshot(
-                            rs, r, colCount, msgId, existing.snapshot, displayText);
+                            rs, r, colCount, sch, msgId, existing.snapshot, displayText);
                     tombstoneToSource.put(msgId, msgId);
                     recalledMessageIds.add(msgId);
                     db.saveTombstoneMapping(msgId, threadId, sender, existing.text, ov.toJson());
@@ -795,20 +851,16 @@ public final class AntiRecallHook {
                     continue;
                 }
 
-                // Case E: View-Once / Ephemeral Photo (限時相片):
-                // Verified: col 32 == 9 means UNVIEWED/VIEWABLE, while 0/other means VIEWED/EXPIRED!
-                // Keep col 82/30/31/25 intact so Messenger opens the photo normally, and lock col 32 = 9
-                // (always viewable) while persisting & restoring cu_A01 on disk if cleared after viewing!
-                if (ModuleConfig.saveEphemeralEnabled) {
-                    Integer ephType = safeGetInt(rs, r, 31);
-                    Boolean isEph = safeGetBool(rs, r, 25);
+                // Case E: View-Once / Ephemeral Photo (限時相片)
+                if (ModuleConfig.saveEphemeralEnabled && sch.ephemeralStateCol >= 0) {
+                    Integer ephType = (sch.ephemeralTypeCol >= 0) ? safeGetInt(rs, r, sch.ephemeralTypeCol) : null;
+                    Boolean isEph = (sch.ephemeralFlagCol >= 0) ? safeGetBool(rs, r, sch.ephemeralFlagCol) : null;
                     if ((renderType != null && renderType == 8)
                             || (ephType != null && ephType > 0)
                             || Boolean.TRUE.equals(isEph)) {
                         RowOverrides ephOv = new RowOverrides(msgId);
                         ephOv.isEphemeralOnly = true;
-                        // Lock view state to 9 (UNVIEWED / VIEWABLE) so it never turns into "已查看"!
-                        ephOv.intOverrides.put(32, 9);
+                        ephOv.intOverrides.put(sch.ephemeralStateCol, 9);
                         if (rowRestores == null) rowRestores = new HashMap<>();
                         rowRestores.put(r, ephOv);
                     }
@@ -824,22 +876,119 @@ public final class AntiRecallHook {
     }
 
     /**
-     * Detects in-place recalls in Open / Group chats (mid.$...) where Messenger mutates
-     * the same row:
-     *   - col 14 = Open isUnsent boolean
-     *   - col 23 = TAM isUnsent boolean
-     *   - col 79 = Open unsentTimestampMs (nullable long)
-     *   - col 82 = message_rendering_type
-     *   - col 70 = text cleared
-     *   - col 101 = sticker/metadata cleared
+     * Dynamically discovers OrcaTempMessageList column indices if a future Messenger version
+     * adds/removes columns (colCount != 124). Never affects the verified 590 (colCount == 124) fast path.
      */
+    private static MessageListSchema autoDiscoverMessageListSchema(Object rs, int rowCount, int colCount) {
+        int scanRows = Math.min(rowCount, 12);
+        int msgIdCol = -1;
+        int mediaUrlCol = -1;
+        int transportTagCol = -1;
+        int stickerMetaCol = -1;
+
+        for (int r = 0; r < scanRows; r++) {
+            for (int c = 0; c < colCount; c++) {
+                String s = safeGetString(rs, r, c);
+                if (s == null || s.isEmpty()) continue;
+                if (msgIdCol == -1 && (s.startsWith("mid.") || s.startsWith("m_"))) {
+                    msgIdCol = c;
+                } else if (mediaUrlCol == -1 && s.startsWith("/messaging/lightspeed/media_fallback/")) {
+                    mediaUrlCol = c;
+                } else if (transportTagCol == -1 && (s.startsWith("AdvancedCrypto##") || (s.startsWith("##") && s.endsWith("###")))) {
+                    transportTagCol = c;
+                } else if (stickerMetaCol == -1 && s.startsWith("{")
+                        && (s.contains("\"sticker\"") || s.contains("\"contextual_menu_actions\"") || s.contains("\"ai_bot_summon_metadata\""))) {
+                    stickerMetaCol = c;
+                }
+            }
+        }
+
+        // Confirm this is actually OrcaTempMessageList (must have transportTag or mediaUrl + msgId)
+        if (msgIdCol == -1 && transportTagCol != -1) {
+            // TAM/E2EE fallback: find adjacent identical numeric ID columns (like col 19 & col 20)
+            for (int c = 5; c < Math.min(40, colCount - 1); c++) {
+                String a = safeGetString(rs, 0, c);
+                String b = safeGetString(rs, 0, c + 1);
+                if (a != null && a.equals(b) && a.matches("\\d{6,15}")) {
+                    msgIdCol = c;
+                    break;
+                }
+            }
+        }
+        if (msgIdCol == -1 || (mediaUrlCol == -1 && transportTagCol == -1)) {
+            return null;
+        }
+
+        // Sender name is typically 2-4 columns before mediaUrlCol (non-URL, non-numeric)
+        int senderCol = -1;
+        if (mediaUrlCol > 3) {
+            for (int c = mediaUrlCol - 1; c >= Math.max(0, mediaUrlCol - 5); c--) {
+                String s = safeGetString(rs, 0, c);
+                if (s != null && !s.isEmpty() && !s.matches("\\d+") && !s.startsWith("/") && !s.startsWith("http")) {
+                    senderCol = c;
+                    break;
+                }
+            }
+        }
+
+        // ThreadId is a numeric string column that stays identical across rows
+        int threadIdCol = -1;
+        if (scanRows >= 2) {
+            for (int c = Math.max(0, msgIdCol + 1); c < colCount; c++) {
+                if (c == msgIdCol || c == senderCol || c == mediaUrlCol || c == transportTagCol) continue;
+                String s0 = safeGetString(rs, 0, c);
+                if (s0 != null && s0.matches("\\d{7,20}")) {
+                    boolean allSame = true;
+                    for (int r = 1; r < scanRows; r++) {
+                        if (!s0.equals(safeGetString(rs, r, c))) {
+                            allSame = false;
+                            break;
+                        }
+                    }
+                    if (allSame) {
+                        threadIdCol = c;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Message text is a non-URL, non-JSON, non-numeric string column after senderCol
+        int textCol = -1;
+        int startTextScan = (mediaUrlCol > 0) ? mediaUrlCol + 2 : msgIdCol + 2;
+        for (int c = startTextScan; c < colCount; c++) {
+            if (c == threadIdCol || c == transportTagCol || c == stickerMetaCol) continue;
+            int nonEmptyCount = 0;
+            boolean looksLikeText = false;
+            for (int r = 0; r < scanRows; r++) {
+                String s = safeGetString(rs, r, c);
+                if (s != null && !s.isEmpty() && !s.startsWith("http") && !s.startsWith("/")
+                        && !s.startsWith("{") && !s.startsWith("mid.") && !s.startsWith("m_")
+                        && !s.startsWith("AdvancedCrypto##") && !s.startsWith("##")) {
+                    nonEmptyCount++;
+                    if (s.length() <= 2000) looksLikeText = true;
+                }
+            }
+            if (looksLikeText && nonEmptyCount > 0) {
+                textCol = c;
+                break;
+            }
+        }
+
+        return new MessageListSchema(colCount, msgIdCol, senderCol, textCol, threadIdCol,
+                -1, -1, -1, -1, -1, -1, -1, stickerMetaCol);
+    }
+
     private static boolean isInPlaceRecalled(Object rs, int row, int colCount,
+                                             MessageListSchema sch,
                                              MessageDatabaseHelper.SavedMessage existing,
                                              String curText, Integer curRenderType, Boolean curUnsent23) {
         if (Boolean.TRUE.equals(curUnsent23)) return true;
-        if (Boolean.TRUE.equals(safeGetBool(rs, row, 14))) return true;
-        Long unsentTs79 = safeGetNullableLong(rs, row, 79);
-        if (unsentTs79 != null && unsentTs79 > 1_000_000_000_000L) return true;
+        if (sch.openUnsentCol >= 0 && Boolean.TRUE.equals(safeGetBool(rs, row, sch.openUnsentCol))) return true;
+        if (sch.unsentTsCol >= 0) {
+            Long unsentTs = safeGetNullableLong(rs, row, sch.unsentTsCol);
+            if (unsentTs != null && unsentTs > 1_000_000_000_000L) return true;
+        }
         if (curRenderType != null && curRenderType == 1) return true;
         if ((curText == null || curText.isEmpty()) && existing.text != null
                 && !existing.text.isEmpty() && !existing.text.equals("[媒體/貼圖/語音]")) {
@@ -847,15 +996,34 @@ public final class AntiRecallHook {
         }
         try {
             JSONObject root = new JSONObject(existing.snapshot);
-            JSONObject strs = root.optJSONObject("s");
-            if (strs != null && strs.has("101")) {
-                String cur101 = safeGetString(rs, row, 101);
-                if (cur101 == null || cur101.isEmpty()) return true;
+            if (sch.stickerMetaCol >= 0) {
+                JSONObject strs = root.optJSONObject("s");
+                String sk = String.valueOf(sch.stickerMetaCol);
+                if (strs != null && strs.has(sk)) {
+                    String curMeta = safeGetString(rs, row, sch.stickerMetaCol);
+                    if (curMeta == null || curMeta.isEmpty()) return true;
+                }
             }
-            JSONObject ints = root.optJSONObject("i");
-            if (ints != null && ints.has("82") && curRenderType != null
-                    && curRenderType.intValue() != ints.optInt("82")) {
-                return true;
+            if (sch.renderTypeCol >= 0) {
+                JSONObject ints = root.optJSONObject("i");
+                String rk = String.valueOf(sch.renderTypeCol);
+                if (ints != null && ints.has(rk) && curRenderType != null
+                        && curRenderType.intValue() != ints.optInt(rk)) {
+                    return true;
+                }
+            }
+            // Adaptive fallback for unknown future colCount: detect false->true bool flip
+            if (sch.openUnsentCol == -1) {
+                JSONObject bools = root.optJSONObject("b");
+                if (bools != null) {
+                    Iterator<String> it = bools.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if (!bools.optBoolean(k) && Boolean.TRUE.equals(safeGetBool(rs, row, Integer.parseInt(k)))) {
+                            return true;
+                        }
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -878,7 +1046,7 @@ public final class AntiRecallHook {
         return null;
     }
 
-    private static String buildRowSnapshot(Object rs, int row, int colCount) {
+    private static String buildRowSnapshot(Object rs, int row, int colCount, MessageListSchema sch) {
         try {
             JSONObject root = new JSONObject();
             JSONObject strs = new JSONObject();
@@ -888,7 +1056,7 @@ public final class AntiRecallHook {
             JSONObject valLongs = new JSONObject();
 
             for (int c = 0; c < colCount; c++) {
-                if (c == COL_MSG_ID || c == COL_SENDER || c == COL_THREAD_ID) continue;
+                if (c == sch.msgIdCol || c == sch.senderCol || c == sch.threadIdCol) continue;
                 String s = safeGetString(rs, row, c);
                 if (s != null && !s.isEmpty() && s.length() <= 2000) {
                     strs.put(String.valueOf(c), s);
@@ -923,19 +1091,22 @@ public final class AntiRecallHook {
     }
 
     private static RowOverrides buildRestoreOverridesFromSnapshot(Object rs, int row, int colCount,
+                                                                  MessageListSchema sch,
                                                                   String sourceMsgId,
                                                                   String sourceSnapshotJson,
                                                                   String rescuedText) {
         RowOverrides ov = new RowOverrides(sourceMsgId);
         // For media messages where original text was null, if we have the live child ResultSet
-        // keep col 70 null so media renders cleanly; if after force-stop the child ResultSet is gone,
+        // keep textCol null so media renders cleanly; if after force-stop the child ResultSet is gone,
         // show a clear fallback label so the rescued media message never vanishes!
         boolean hasText = (rescuedText != null && !rescuedText.isEmpty()
                 && !rescuedText.equals("[媒體/貼圖/語音]") && !rescuedText.equals("[貼圖/圖片/語音/影片]"));
-        if (hasText) {
-            ov.strOverrides.put(COL_TEXT, rescuedText);
-        } else {
-            ov.strOverrides.put(COL_TEXT, "[已防撤回：圖片/影片/語音/貼圖]");
+        if (sch.textCol >= 0) {
+            if (hasText) {
+                ov.strOverrides.put(sch.textCol, rescuedText);
+            } else {
+                ov.strOverrides.put(sch.textCol, "[已防撤回：圖片/影片/語音/貼圖]");
+            }
         }
 
         try {
@@ -946,7 +1117,7 @@ public final class AntiRecallHook {
                 while (it.hasNext()) {
                     String k = it.next();
                     int c = Integer.parseInt(k);
-                    if (c == COL_TEXT) continue;
+                    if (c == sch.textCol) continue;
                     String oldS = strs.optString(k, "");
                     String curS = safeGetString(rs, row, c);
                     if (!oldS.isEmpty() && (curS == null || curS.isEmpty())) {
