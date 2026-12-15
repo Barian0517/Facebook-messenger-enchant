@@ -1551,11 +1551,7 @@ public final class AntiRecallHook {
     private static Object loadWrappedJqlFromDisk(ClassLoader cl, String key) {
         try {
             java.io.File f = getAttachmentCacheFile(key);
-            if (f == null || !f.exists()) {
-                // No captured reaction template on disk yet (e.g. fresh install or dual-app user 999):
-                // synthesize a clean 1-row native "🚫" reaction JQLResultSet wrapped in ChildResultSetUtils.A03's return type!
-                return synthesizeDefaultBannedReactionWrapper(cl);
-            }
+            if (f == null || !f.exists()) return null;
             try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.FileInputStream(f))) {
                 String wrapperClassName = ois.readUTF();
                 byte[] colTypes = (byte[]) ois.readObject();
@@ -1759,11 +1755,7 @@ public final class AntiRecallHook {
     private static Object loadJqlResultSetFromDisk(ClassLoader cl, String key) {
         try {
             java.io.File f = getAttachmentCacheFile(key);
-            if (f == null || !f.exists()) {
-                // No captured reaction template on disk yet (e.g. fresh install or dual-app user 999):
-                // synthesize a clean 1-row native "🚫" reaction JQLResultSet wrapped in ChildResultSetUtils.A03's return type!
-                return synthesizeDefaultBannedReactionWrapper(cl);
-            }
+            if (f == null || !f.exists()) return null;
             try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.FileInputStream(f))) {
                 byte[] colTypes = (byte[]) ois.readObject();
                 short[] valOff = (short[]) ois.readObject();
