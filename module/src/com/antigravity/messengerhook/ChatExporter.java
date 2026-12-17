@@ -9,7 +9,9 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Toast;
@@ -87,6 +89,8 @@ public final class ChatExporter {
             toast(activity, "找不到對話列表，請確認目前停留在聊天室內");
             return;
         }
+        XposedBridge.log(MainHook.TAG + "ChatExporter matched listView: " + recycler.getClass().getName()
+                + " (" + recycler.getWidth() + "x" + recycler.getHeight() + ")");
 
         autoLoading = true;
         autoLoadThreadId = tid;
@@ -126,15 +130,10 @@ public final class ChatExporter {
 
             // Trigger upward scroll to load older pages natively
             try {
-                listView.scrollBy(0, -3200);
-                // Also try RecyclerView.smoothScrollBy if scrollBy is no-op
-                try {
-                    listView.getClass().getMethod("smoothScrollBy", int.class, int.class)
-                            .invoke(listView, 0, -3200);
-                } catch (Throwable ignored) {
-                }
+                listView.scrollBy(0, -2400);
             } catch (Throwable ignored) {
             }
+            dispatchSwipeDown(listView);
 
             MessageDatabaseHelper db = MessageDatabaseHelper.getInstance(act);
             int nowCount = (db != null && autoLoadThreadId != null)
@@ -156,39 +155,104 @@ public final class ChatExporter {
         }
     };
 
+    private static void dispatchSwipeDown(final View target) {
+        if (target == null || !target.isAttachedToWindow()) return;
+        final int w = target.getWidth();
+        final int h = target.getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        final float x = w * 0.5f;
+        final float startY = h * 0.25f;
+        final float endY = h * 0.82f;
+        final int steps = 5;
+        final long downTime = SystemClock.uptimeMillis();
+
+        try {
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0);
+            target.dispatchTouchEvent(down);
+            down.recycle();
+        } catch (Throwable ignored) {
+            return;
+        }
+
+        for (int i = 1; i <= steps; i++) {
+            final int step = i;
+            mainHandler.postDelayed(() -> {
+                if (!target.isAttachedToWindow()) return;
+                long now = SystemClock.uptimeMillis();
+                float y = startY + (endY - startY) * ((float) step / steps);
+                try {
+                    MotionEvent move = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_MOVE, x, y, 0);
+                    target.dispatchTouchEvent(move);
+                    move.recycle();
+                    if (step == steps) {
+                        MotionEvent up = MotionEvent.obtain(downTime, now + 10, MotionEvent.ACTION_UP, x, endY, 0);
+                        target.dispatchTouchEvent(up);
+                        up.recycle();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, i * 22L);
+        }
+    }
+
     private static View findMessageListView(Activity activity) {
         if (activity == null) return null;
         try {
             View root = activity.getWindow().getDecorView();
-            return findLargestScrollableChild(root);
+            View[] bestRecycler = new View[1];
+            int[] bestRecyclerArea = new int[1];
+            View[] bestScrollable = new View[1];
+            int[] bestScrollableArea = new int[1];
+            scanScrollableViews(root, bestRecycler, bestRecyclerArea, bestScrollable, bestScrollableArea);
+            if (bestRecycler[0] != null) return bestRecycler[0];
+            return bestScrollable[0];
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private static View findLargestScrollableChild(View v) {
-        if (v == null || v.getVisibility() != View.VISIBLE) return null;
-        String clsName = v.getClass().getName();
-        if (clsName.contains("RecyclerView") && v.getHeight() > 400 && v.getWidth() > 300) {
-            return v;
+    private static boolean isRecyclerOrListSubclass(Class<?> cls) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            String n = c.getName();
+            if (n.contains("RecyclerView") || n.contains("ListView") || n.contains("ScrollView")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void scanScrollableViews(View v,
+                                            View[] bestRecycler, int[] bestRecyclerArea,
+                                            View[] bestScrollable, int[] bestScrollableArea) {
+        if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown()) return;
+        int w = v.getWidth();
+        int h = v.getHeight();
+        if (w > 300 && h > 400) {
+            int area = w * h;
+            if (isRecyclerOrListSubclass(v.getClass())) {
+                if (area > bestRecyclerArea[0]) {
+                    bestRecyclerArea[0] = area;
+                    bestRecycler[0] = v;
+                }
+                return;
+            }
+            try {
+                if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
+                    if (area > bestScrollableArea[0]) {
+                        bestScrollableArea[0] = area;
+                        bestScrollable[0] = v;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
-            View best = null;
-            int bestArea = 0;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                View cand = findLargestScrollableChild(vg.getChildAt(i));
-                if (cand != null) {
-                    int area = cand.getWidth() * cand.getHeight();
-                    if (area > bestArea) {
-                        bestArea = area;
-                        best = cand;
-                    }
-                }
+                scanScrollableViews(vg.getChildAt(i), bestRecycler, bestRecyclerArea, bestScrollable, bestScrollableArea);
             }
-            return best;
         }
-        return null;
     }
 
     /**
