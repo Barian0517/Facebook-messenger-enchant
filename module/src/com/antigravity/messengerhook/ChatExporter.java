@@ -1,6 +1,7 @@
 package com.antigravity.messengerhook;
 
 import android.app.Activity;
+import android.content.ContentProvider;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -11,40 +12,66 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.InputStream;
+import java.io.ObjectInputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.lang.ref.WeakReference;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Streaming HTML chat history exporter + safe rate-limited auto-scroll history loader.
- *
- * - Auto-loader: Gently scrolls Messenger's active message list RecyclerView upward (~750ms/page)
- *   to trigger Messenger's own native pagination (works for both Open & E2EE chats without
- *   touching private APIs). Every loaded page is automatically deduplicated & saved into SQLite.
- * - HTML Exporter: Streams all collected messages for the current thread directly from SQLite
- *   to Downloads/MessengerExport/ as a clean, searchable dark-mode Messenger-style web page
- *   (safe for 100,000+ messages / 3+ years of history with <5MB RAM).
+ * Streaming HTML chat history exporter (with full photo/sticker/video/voice media support
+ * for both Open/Group and E2EE/TAM chats) + safe rate-limited auto-scroll history loader.
  */
 public final class ChatExporter {
 
     private static final ExecutorService exportExecutor = Executors.newSingleThreadExecutor();
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private static final Pattern UUID_PATTERN = Pattern.compile(
+            "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    );
+
+    // Captured E2EE TamAttachmentProvider URIs & URI template
+    private static final ConcurrentHashMap<String, String> tamTokenToUri = new ConcurrentHashMap<>();
+    private static volatile String tamUriPrefix = null;
+    private static volatile String tamUriSuffix = null;
 
     private static volatile boolean autoLoading = false;
     private static volatile String autoLoadThreadId = null;
@@ -52,6 +79,95 @@ public final class ChatExporter {
     private static int lastKnownCount = 0;
     private static int stagnantTicks = 0;
     private static Runnable onProgressCallback = null;
+
+    /**
+     * Hooks TamAttachmentProvider so E2EE/TAM content tokens (UUIDs) can be resolved
+     * cleanly in-process via ContentResolver when exporting chat media.
+     */
+    public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
+        XC_MethodHook uriCaptureHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args == null || param.args.length == 0) return;
+                Object arg0 = param.args[0];
+                if (!(arg0 instanceof Uri)) return;
+                Uri uri = (Uri) arg0;
+                String auth = uri.getAuthority();
+                if (auth == null || !auth.contains("tam-attachment")) return;
+                recordTamUri(uri.toString());
+            }
+        };
+
+        try {
+            Class<?> tamCls = XposedHelpers.findClass(
+                    "com.facebook.xapp.messaging.composer.broadcast.transportagnostic.attachment.source.TamAttachmentProvider",
+                    lpparam.classLoader
+            );
+            XposedBridge.hookAllMethods(tamCls, "openFile", uriCaptureHook);
+            XposedBridge.hookAllMethods(tamCls, "openAssetFile", uriCaptureHook);
+            XposedBridge.hookAllMethods(tamCls, "openTypedAssetFile", uriCaptureHook);
+            XposedBridge.hookAllMethods(tamCls, "query", uriCaptureHook);
+            XposedBridge.log(MainHook.TAG + "Hooked TamAttachmentProvider for E2EE media export");
+        } catch (Throwable t) {
+            XposedBridge.log(MainHook.TAG + "TamAttachmentProvider direct hook skip: " + t);
+        }
+
+        // Also hook base ContentProvider.openAssetFile/openFile in case TamAttachmentProvider inherits them
+        try {
+            XposedHelpers.findAndHookMethod(ContentProvider.class, "openAssetFile",
+                    Uri.class, String.class, uriCaptureHook);
+            XposedHelpers.findAndHookMethod(ContentProvider.class, "openFile",
+                    Uri.class, String.class, uriCaptureHook);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void recordTamUri(String uriStr) {
+        if (uriStr == null) return;
+        Matcher m = UUID_PATTERN.matcher(uriStr);
+        if (!m.find()) return;
+        String uuid = m.group().toUpperCase(Locale.US);
+        tamTokenToUri.put(uuid, uriStr);
+
+        String prefix = uriStr.substring(0, m.start());
+        String suffix = uriStr.substring(m.end());
+        if (!prefix.equals(tamUriPrefix)) {
+            tamUriPrefix = prefix;
+            tamUriSuffix = suffix;
+            XposedBridge.log(MainHook.TAG + "Captured TAM URI template: " + prefix + "<UUID>" + suffix);
+            saveTamTemplate(AntiRecallHook.getAppContext(), prefix, suffix);
+        }
+    }
+
+    private static void saveTamTemplate(Context ctx, String prefix, String suffix) {
+        if (ctx == null || prefix == null) return;
+        try {
+            File f = new File(ctx.getFilesDir(), "ag_tam_template.txt");
+            try (BufferedWriter bw = new BufferedWriter(new FileWriter(f))) {
+                bw.write(prefix);
+                bw.newLine();
+                bw.write(suffix != null ? suffix : "");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void loadTamTemplateIfNeeded(Context ctx) {
+        if (tamUriPrefix != null || ctx == null) return;
+        try {
+            File f = new File(ctx.getFilesDir(), "ag_tam_template.txt");
+            if (!f.exists()) return;
+            try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                String p = br.readLine();
+                String s = br.readLine();
+                if (p != null && !p.isEmpty()) {
+                    tamUriPrefix = p;
+                    tamUriSuffix = (s != null) ? s : "";
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     public static boolean isAutoLoading() {
         return autoLoading;
@@ -99,7 +215,7 @@ public final class ChatExporter {
         lastKnownCount = (db != null) ? db.getThreadMessageCount(tid) : 0;
         stagnantTicks = 0;
 
-        toast(activity, "開始自動向上載入歷史訊息…（再次點擊可隨時暫停）");
+        toast(activity, "開始自動向上載入歷史訊息…（單擊橘色懸浮球可隨時暫停）");
         notifyProgress();
         mainHandler.postDelayed(autoScrollTick, 600);
     }
@@ -128,7 +244,6 @@ public final class ChatExporter {
                 return;
             }
 
-            // Trigger upward scroll to load older pages natively
             try {
                 listView.scrollBy(0, -2400);
             } catch (Throwable ignored) {
@@ -146,7 +261,6 @@ public final class ChatExporter {
             }
             notifyProgress();
 
-            // Stop automatically after ~12 seconds (16 ticks) of no new messages
             if (stagnantTicks >= 16) {
                 stopAutoLoad(act, "已達歷史最頂端或暫無更多舊訊息！共收錄 " + nowCount + " 則");
                 return;
@@ -255,9 +369,72 @@ public final class ChatExporter {
         }
     }
 
+    private static final class ExportedMedia {
+        final String relPath;
+        final String mime;
+        final String inlineDataUri; // non-null for small images within inline budget
+
+        ExportedMedia(String relPath, String mime, String inlineDataUri) {
+            this.relPath = relPath;
+            this.mime = mime;
+            this.inlineDataUri = inlineDataUri;
+        }
+    }
+
+    private static final class MediaInfo {
+        final String ext;
+        final String mime;
+
+        MediaInfo(String ext, String mime) {
+            this.ext = ext;
+            this.mime = mime;
+        }
+    }
+
+    private static final class MediaExportContext {
+        final Context appCtx;
+        final String exportFolder;
+        final File fallbackDir;
+        final Map<String, List<File>> agMediaIndex;
+        int mediaCounter = 0;
+        long inlineBudgetRemaining = 15L * 1024L * 1024L; // 15 MB inline cap for mobile Chrome
+
+        MediaExportContext(Context appCtx, String exportFolder, File fallbackDir) {
+            this.appCtx = appCtx;
+            this.exportFolder = exportFolder;
+            this.fallbackDir = fallbackDir;
+            this.agMediaIndex = buildAgMediaIndex(appCtx);
+        }
+    }
+
+    private static Map<String, List<File>> buildAgMediaIndex(Context appCtx) {
+        Map<String, List<File>> map = new HashMap<>();
+        try {
+            File dir = new File(appCtx.getFilesDir(), "ag_media");
+            File[] files = dir.listFiles();
+            if (files == null) return map;
+            for (File f : files) {
+                if (!f.isFile() || f.length() < 500) continue;
+                String name = f.getName();
+                if (!name.endsWith(".dat")) continue;
+                int idx = name.indexOf("_cu_A0");
+                if (idx <= 0) continue;
+                String safeMsgId = name.substring(0, idx);
+                List<File> list = map.get(safeMsgId);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    map.put(safeMsgId, list);
+                }
+                list.add(f);
+            }
+        } catch (Throwable ignored) {
+        }
+        return map;
+    }
+
     /**
-     * Streams the current conversation's entire SQLite history to a self-contained,
-     * searchable HTML web page in Downloads/MessengerExport/.
+     * Streams the current conversation's entire SQLite history + media files to
+     * Download/MessengerExport/<ExportFolder>/index.html + media/.
      */
     public static void exportCurrentThreadToHtml(final Context ctx) {
         final String threadId = AntiRecallHook.getCurrentActiveThreadId();
@@ -271,33 +448,43 @@ public final class ChatExporter {
             return;
         }
 
-        toast(ctx, "正在串流匯出 HTML 網頁版紀錄…");
+        toast(ctx, "正在串流匯出 HTML 網頁與媒體檔案…");
         exportExecutor.execute(() -> {
+            Context appCtx = ctx.getApplicationContext();
+            loadTamTemplateIfNeeded(appCtx);
+
             String dateTag = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(new Date());
-            String fileName = "Messenger_" + threadId.replaceAll("[^a-zA-Z0-9_-]", "_") + "_" + dateTag + ".html";
+            String exportFolder = "Messenger_" + threadId.replaceAll("[^a-zA-Z0-9_-]", "_") + "_" + dateTag;
             OutputStream os = null;
+            File fallbackExportDir = null;
             String savedLocation = null;
 
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues cv = new ContentValues();
-                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, "index.html");
                     cv.put(MediaStore.Downloads.MIME_TYPE, "text/html");
-                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MessengerExport");
-                    ContentResolver cr = ctx.getApplicationContext().getContentResolver();
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS + "/MessengerExport/" + exportFolder);
+                    ContentResolver cr = appCtx.getContentResolver();
                     Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                     if (uri != null) {
                         os = cr.openOutputStream(uri);
-                        savedLocation = "Download/MessengerExport/" + fileName;
+                        savedLocation = "Download/MessengerExport/" + exportFolder + "/index.html";
                     }
                 }
                 if (os == null) {
-                    File dir = new File(ctx.getApplicationContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "MessengerExport");
-                    if (!dir.exists()) dir.mkdirs();
-                    File out = new File(dir, fileName);
+                    fallbackExportDir = new File(
+                            appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                            "MessengerExport/" + exportFolder
+                    );
+                    if (!fallbackExportDir.exists()) fallbackExportDir.mkdirs();
+                    File out = new File(fallbackExportDir, "index.html");
                     os = new FileOutputStream(out);
                     savedLocation = out.getAbsolutePath();
                 }
+
+                final MediaExportContext mctx = new MediaExportContext(appCtx, exportFolder, fallbackExportDir);
 
                 try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(os, StandardCharsets.UTF_8), 32768)) {
                     writeHtmlHeader(w, threadId);
@@ -314,64 +501,399 @@ public final class ChatExporter {
                                 lastDay[0] = day;
                                 w.write("<div class='day'>" + escapeHtml(day) + "</div>\n");
                             }
+
+                            String[] mimeHintOut = new String[1];
+                            List<ExportedMedia> mediaItems = collectMediaForMessage(mctx, msgId, mimeHintOut);
+
                             w.write("<div class='msg" + (isRecalled ? " recalled" : "") + "'>");
                             w.write("<div class='meta'><span class='sender'>" + escapeHtml(sender != null ? sender : "") + "</span>");
                             w.write("<span class='time'>" + timeFmt.format(d) + "</span>");
                             if (isRecalled) w.write("<span class='badge'>🚫 已防撤回</span>");
                             w.write("</div>");
-                            w.write("<div class='body'>" + escapeHtml(text != null ? text : "").replace("\n", "<br>") + "</div>");
+
+                            boolean isPlaceholderText = "[媒體/貼圖/語音]".equals(text) || "[媒體訊息]".equals(text);
+                            if (text != null && !text.isEmpty() && !(isPlaceholderText && !mediaItems.isEmpty())) {
+                                String displayText = text;
+                                if (isPlaceholderText && mediaItems.isEmpty() && mimeHintOut[0] != null) {
+                                    displayText = formatMimeHintLabel(mimeHintOut[0]);
+                                }
+                                w.write("<div class='body'>" + escapeHtml(displayText).replace("\n", "<br>") + "</div>");
+                            }
+
+                            if (!mediaItems.isEmpty()) {
+                                w.write("<div class='media-wrap'>");
+                                for (ExportedMedia em : mediaItems) {
+                                    if (em.mime.startsWith("image/")) {
+                                        String src = (em.inlineDataUri != null) ? em.inlineDataUri : em.relPath;
+                                        w.write("<a href='" + escapeHtml(em.relPath) + "' target='_blank'>"
+                                                + "<img class='media-img' src='" + src + "' loading='lazy'></a>");
+                                    } else if (em.mime.startsWith("video/")) {
+                                        w.write("<video class='media-vid' src='" + escapeHtml(em.relPath)
+                                                + "' controls preload='none'></video>");
+                                    } else if (em.mime.startsWith("audio/")) {
+                                        w.write("<audio class='media-aud' src='" + escapeHtml(em.relPath)
+                                                + "' controls preload='none'></audio>");
+                                    } else {
+                                        w.write("<a class='media-file' href='" + escapeHtml(em.relPath)
+                                                + "' target='_blank'>📎 " + escapeHtml(em.relPath) + "</a>");
+                                    }
+                                }
+                                w.write("</div>");
+                            }
+
                             w.write("</div>\n");
                         } catch (Throwable ignored) {
                         }
                     });
 
-                    writeHtmlFooter(w, total);
+                    writeHtmlFooter(w, total, mctx.mediaCounter);
                     w.flush();
                     final String loc = savedLocation;
                     final int finalTotal = total;
-                    XposedBridge.log(MainHook.TAG + "Exported " + finalTotal + " msgs to " + loc);
-                    toast(ctx, "匯出完成！共 " + finalTotal + " 則\n已存至：" + loc);
+                    final int finalMedia = mctx.mediaCounter;
+                    XposedBridge.log(MainHook.TAG + "Exported " + finalTotal + " msgs, " + finalMedia + " media to " + loc);
+                    toast(ctx, "匯出完成！共 " + finalTotal + " 則訊息、" + finalMedia + " 個媒體\n位置：" + loc);
                 }
             } catch (Throwable t) {
-                XposedBridge.log(MainHook.TAG + "Export HTML error: " + t);
+                XposedBridge.log(MainHook.TAG + "exportCurrentThreadToHtml error: " + t);
                 toast(ctx, "匯出失敗：" + t.getMessage());
             }
         });
     }
 
+    private static String formatMimeHintLabel(String mime) {
+        if (mime.startsWith("image/webp")) return "[🏷️ 貼圖 (尚未載入原檔)]";
+        if (mime.startsWith("image/")) return "[🖼️ 圖片 (尚未載入原圖)]";
+        if (mime.startsWith("video/")) return "[🎬 影片 (尚未載入)]";
+        if (mime.startsWith("audio/")) return "[🎙️ 語音 (尚未載入)]";
+        return "[📎 媒體 (" + mime + ")]";
+    }
+
+    private static List<ExportedMedia> collectMediaForMessage(MediaExportContext mctx, String msgId, String[] mimeHintOut) {
+        List<ExportedMedia> results = new ArrayList<>();
+        if (msgId == null || msgId.isEmpty()) return results;
+        String safeMsgId = msgId.replaceAll("[^a-zA-Z0-9._-]", "_");
+
+        // 1. Open/Group locally cached media in files/ag_media/
+        List<File> cachedFiles = mctx.agMediaIndex.get(safeMsgId);
+        if (cachedFiles != null && !cachedFiles.isEmpty()) {
+            // Largest first so full-res takes precedence over thumbnails
+            Collections.sort(cachedFiles, (a, b) -> Long.compare(b.length(), a.length()));
+            Set<Long> seenSizes = new HashSet<>();
+            for (File f : cachedFiles) {
+                long len = f.length();
+                if (len < 500 || seenSizes.contains(len)) continue;
+                seenSizes.add(len);
+                byte[] bytes = readFileBytes(f, 20 * 1024 * 1024);
+                if (bytes != null && bytes.length > 0) {
+                    ExportedMedia em = writeExportedMedia(mctx, bytes, null);
+                    if (em != null) results.add(em);
+                }
+            }
+        }
+
+        // 2. Attachment metadata (.bin) for E2EE UUID tokens, local paths, or uncached remote URLs
+        File attDir = new File(mctx.appCtx.getFilesDir(), "ag_attachments");
+        File binFile = new File(attDir, safeMsgId + "_cu_A01.bin");
+        if (!binFile.exists()) {
+            binFile = new File(attDir, safeMsgId + "_cu_A00.bin");
+        }
+        if (binFile.exists()) {
+            Object[] objs = readAttachmentObjs(binFile);
+            if (objs != null) {
+                List<String> uuids = new ArrayList<>();
+                List<String> localPaths = new ArrayList<>();
+                List<String> remoteUrls = new ArrayList<>();
+                String mimeHint = null;
+
+                for (Object o : objs) {
+                    if (!(o instanceof String)) continue;
+                    String s = (String) o;
+                    if (s.isEmpty()) continue;
+                    if (mimeHint == null && (s.startsWith("image/") || s.startsWith("video/") || s.startsWith("audio/"))) {
+                        mimeHint = s;
+                    }
+                    if (UUID_PATTERN.matcher(s).matches()) {
+                        uuids.add(s);
+                    } else if (s.startsWith("file:///") || s.startsWith("/data/")) {
+                        localPaths.add(s);
+                    } else if (s.startsWith("https://") && !s.contains("p160x160") && !s.contains("s160x160")
+                            && (s.contains("fbcdn.net") || s.contains("fbsbx.com") || s.contains("scontent") || s.contains("lookaside"))) {
+                        remoteUrls.add(s);
+                    }
+                }
+                if (mimeHintOut != null) mimeHintOut[0] = mimeHint;
+
+                // 2a. E2EE/TAM UUID content tokens (pairs of [full, preview])
+                if (!uuids.isEmpty() && results.isEmpty()) {
+                    Set<Integer> seenByteLens = new HashSet<>();
+                    int i = 0;
+                    while (i < uuids.size()) {
+                        byte[] bytes = readTamTokenBytes(mctx.appCtx, uuids.get(i));
+                        boolean paired = (i + 1 < uuids.size());
+                        if (bytes == null && paired) {
+                            // Fall back to preview token in the pair
+                            bytes = readTamTokenBytes(mctx.appCtx, uuids.get(i + 1));
+                        }
+                        if (bytes != null && bytes.length >= 200 && seenByteLens.add(bytes.length)) {
+                            ExportedMedia em = writeExportedMedia(mctx, bytes, mimeHint);
+                            if (em != null) results.add(em);
+                        }
+                        i += paired ? 2 : 1;
+                    }
+                }
+
+                // 2b. Local file paths
+                if (!localPaths.isEmpty() && results.isEmpty()) {
+                    Set<String> seen = new HashSet<>();
+                    for (String p : localPaths) {
+                        String path = p.startsWith("file://") ? p.substring(7) : p;
+                        if (!seen.add(path)) continue;
+                        File lf = new File(path);
+                        if (lf.isFile() && lf.length() >= 200) {
+                            byte[] bytes = readFileBytes(lf, 20 * 1024 * 1024);
+                            if (bytes != null) {
+                                ExportedMedia em = writeExportedMedia(mctx, bytes, mimeHint);
+                                if (em != null) results.add(em);
+                            }
+                        }
+                    }
+                }
+
+                // 2c. Remote URLs if ag_media hadn't cached them yet
+                if (!remoteUrls.isEmpty() && results.isEmpty()) {
+                    Set<String> seen = new HashSet<>();
+                    for (String u : remoteUrls) {
+                        if (!seen.add(u)) continue;
+                        byte[] bytes = downloadUrlBytes(u, 15 * 1024 * 1024);
+                        if (bytes != null && bytes.length >= 500) {
+                            ExportedMedia em = writeExportedMedia(mctx, bytes, mimeHint);
+                            if (em != null) results.add(em);
+                            break; // one main attachment per URL group to keep export fast
+                        }
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static byte[] readTamTokenBytes(Context appCtx, String uuid) {
+        if (uuid == null || appCtx == null) return null;
+        String upper = uuid.toUpperCase(Locale.US);
+        List<String> candidates = new ArrayList<>();
+        String exact = tamTokenToUri.get(upper);
+        if (exact != null) candidates.add(exact);
+        if (tamUriPrefix != null) {
+            candidates.add(tamUriPrefix + uuid + (tamUriSuffix != null ? tamUriSuffix : ""));
+        } else {
+            candidates.add("content://com.facebook.orca.tam-attachment/" + uuid);
+        }
+
+        ContentResolver cr = appCtx.getContentResolver();
+        for (String uriStr : candidates) {
+            try (InputStream is = cr.openInputStream(Uri.parse(uriStr))) {
+                if (is != null) {
+                    byte[] data = readStreamBytes(is, 20 * 1024 * 1024);
+                    if (data != null && data.length > 0) return data;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Object[] readAttachmentObjs(File binFile) {
+        try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(binFile))) {
+            ois.readUTF();    // wrapperClassName
+            ois.readObject(); // colTypes
+            ois.readObject(); // valOff
+            ois.readObject(); // nullOff
+            ois.readObject(); // idCols
+            ois.readShort();  // colCount
+            ois.readShort();  // intCount
+            ois.readShort();  // longCount
+            ois.readShort();  // dblCount
+            ois.readShort();  // boolCount
+            ois.readShort();  // nullPrimCount
+            ois.readShort();  // objCount
+            ois.readInt();    // rowCount
+            ois.readObject(); // ints
+            ois.readObject(); // longs
+            ois.readObject(); // dbls
+            ois.readObject(); // bools
+            ois.readObject(); // nulls
+            Object objs = ois.readObject();
+            if (objs instanceof Object[]) return (Object[]) objs;
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static ExportedMedia writeExportedMedia(MediaExportContext mctx, byte[] bytes, String mimeHint) {
+        if (bytes == null || bytes.length == 0) return null;
+        MediaInfo info = detectMediaType(bytes, mimeHint);
+        mctx.mediaCounter++;
+        String fileName = String.format(Locale.US, "m_%05d.%s", mctx.mediaCounter, info.ext);
+
+        boolean written = false;
+        if (Build.VERSION.SDK_INT >= 29 && mctx.fallbackDir == null) {
+            try {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                cv.put(MediaStore.Downloads.MIME_TYPE, info.mime);
+                cv.put(MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/MessengerExport/" + mctx.exportFolder + "/media");
+                ContentResolver cr = mctx.appCtx.getContentResolver();
+                Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri != null) {
+                    try (OutputStream out = cr.openOutputStream(uri)) {
+                        if (out != null) {
+                            out.write(bytes);
+                            written = true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!written && mctx.fallbackDir != null) {
+            try {
+                File mediaDir = new File(mctx.fallbackDir, "media");
+                if (!mediaDir.exists()) mediaDir.mkdirs();
+                try (FileOutputStream fos = new FileOutputStream(new File(mediaDir, fileName))) {
+                    fos.write(bytes);
+                    written = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!written) return null;
+
+        String inlineDataUri = null;
+        if (info.mime.startsWith("image/") && bytes.length <= 180_000 && mctx.inlineBudgetRemaining >= bytes.length) {
+            mctx.inlineBudgetRemaining -= bytes.length;
+            inlineDataUri = "data:" + info.mime + ";base64," + Base64.encodeToString(bytes, Base64.NO_WRAP);
+        }
+        return new ExportedMedia("media/" + fileName, info.mime, inlineDataUri);
+    }
+
+    private static MediaInfo detectMediaType(byte[] b, String mimeHint) {
+        if (b.length >= 3 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF) {
+            return new MediaInfo("jpg", "image/jpeg");
+        }
+        if (b.length >= 8 && (b[0] & 0xFF) == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+            return new MediaInfo("png", "image/png");
+        }
+        if (b.length >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') {
+            return new MediaInfo("gif", "image/gif");
+        }
+        if (b.length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+                && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+            return new MediaInfo("webp", "image/webp");
+        }
+        if (b.length >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
+            String brand = new String(b, 8, 4, StandardCharsets.US_ASCII);
+            if ((mimeHint != null && mimeHint.startsWith("audio/")) || brand.startsWith("M4A")) {
+                return new MediaInfo("m4a", "audio/mp4");
+            }
+            return new MediaInfo("mp4", "video/mp4");
+        }
+        if (b.length >= 4 && b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S') {
+            return new MediaInfo("ogg", "audio/ogg");
+        }
+        if (b.length >= 3 && ((b[0] == 'I' && b[1] == 'D' && b[2] == '3')
+                || ((b[0] & 0xFF) == 0xFF && (b[1] & 0xE0) == 0xE0))) {
+            return new MediaInfo("mp3", "audio/mpeg");
+        }
+        if (mimeHint != null) {
+            if (mimeHint.startsWith("image/")) return new MediaInfo("jpg", mimeHint);
+            if (mimeHint.startsWith("video/")) return new MediaInfo("mp4", mimeHint);
+            if (mimeHint.startsWith("audio/")) return new MediaInfo("m4a", mimeHint);
+        }
+        return new MediaInfo("bin", "application/octet-stream");
+    }
+
+    private static byte[] readFileBytes(File f, int maxBytes) {
+        if (f == null || !f.isFile() || f.length() > maxBytes) return null;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            return readStreamBytes(fis, maxBytes);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] downloadUrlBytes(String urlStr, int maxBytes) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(8000);
+            conn.setRequestMethod("GET");
+            if (conn.getResponseCode() == 200) {
+                try (InputStream is = conn.getInputStream()) {
+                    return readStreamBytes(is, maxBytes);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private static byte[] readStreamBytes(InputStream is, int maxBytes) {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n, total = 0;
+            while ((n = is.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) return null;
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static void writeHtmlHeader(BufferedWriter w, String threadId) throws Exception {
-        w.write("<!DOCTYPE html><html lang='zh-Hant'><head><meta charset='UTF-8'>");
-        w.write("<meta name='viewport' content='width=device-width,initial-scale=1'>");
-        w.write("<title>Messenger 對話匯出 - " + escapeHtml(threadId) + "</title>");
-        w.write("<style>");
-        w.write("body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#121212;color:#e4e6eb;}");
-        w.write(".topbar{position:sticky;top:0;background:#1e1e1e;padding:12px 16px;border-bottom:1px solid #333;display:flex;gap:10px;align-items:center;z-index:10;}");
-        w.write(".topbar input{flex:1;padding:8px 12px;border-radius:20px;border:1px solid #444;background:#2a2a2a;color:#fff;font-size:14px;}");
-        w.write(".topbar .stat{font-size:12px;color:#aaa;white-space:nowrap;}");
-        w.write(".wrap{max-width:780px;margin:0 auto;padding:16px;}");
-        w.write(".day{text-align:center;margin:20px 0 10px;font-size:12px;color:#8e8e93;}");
-        w.write(".msg{background:#242526;border-radius:14px;padding:10px 14px;margin-bottom:8px;border:1px solid #2f3031;}");
-        w.write(".msg.recalled{border-color:#ff453a;background:#2b1f20;}");
-        w.write(".meta{display:flex;gap:8px;align-items:center;margin-bottom:4px;font-size:12px;}");
-        w.write(".sender{font-weight:600;color:#58a6ff;}");
-        w.write(".time{color:#8e8e93;}");
-        w.write(".badge{background:#ff453a;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;}");
-        w.write(".body{font-size:15px;line-height:1.45;word-break:break-word;}");
-        w.write(".hidden{display:none!important;}");
-        w.write("</style></head><body>");
-        w.write("<div class='topbar'><input id='q' type='search' placeholder='搜尋關鍵字、發送者或 🚫…' oninput='filterMsgs()'><span class='stat' id='st'>載入中…</span></div>");
+        w.write("<!DOCTYPE html>\n<html lang='zh-Hant'><head><meta charset='utf-8'>\n");
+        w.write("<meta name='viewport' content='width=device-width,initial-scale=1'>\n");
+        w.write("<title>Messenger 對話紀錄 - " + escapeHtml(threadId) + "</title>\n");
+        w.write("<style>\n");
+        w.write("body{margin:0;background:#121212;color:#e4e6eb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}\n");
+        w.write(".bar{position:sticky;top:0;z-index:10;background:#1e1e1e;padding:12px 16px;border-bottom:1px solid #333;display:flex;gap:10px;align-items:center;flex-wrap:wrap;}\n");
+        w.write(".bar h1{font-size:15px;margin:0;flex:1;}\n");
+        w.write(".bar input{background:#2c2c2e;border:1px solid #444;color:#fff;padding:7px 12px;border-radius:18px;font-size:14px;width:220px;}\n");
+        w.write(".wrap{max-width:860px;margin:0 auto;padding:16px;}\n");
+        w.write(".day{text-align:center;color:#8e8e93;font-size:12px;margin:20px 0 10px;padding:4px 12px;background:#1e1e1e;border-radius:12px;display:inline-block;position:relative;left:50%;transform:translateX(-50%);}\n");
+        w.write(".msg{background:#242526;border-radius:14px;padding:10px 14px;margin:8px 0;word-break:break-word;}\n");
+        w.write(".msg.recalled{border-left:4px solid #ff453a;background:#2a1d1d;}\n");
+        w.write(".meta{font-size:12px;color:#b0b3b8;margin-bottom:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;}\n");
+        w.write(".sender{font-weight:600;color:#4da3ff;}\n");
+        w.write(".badge{background:#ff453a;color:#fff;padding:1px 6px;border-radius:8px;font-size:11px;}\n");
+        w.write(".body{font-size:15px;line-height:1.45;color:#e4e6eb;}\n");
+        w.write(".media-wrap{margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;}\n");
+        w.write(".media-img{max-width:320px;max-height:360px;border-radius:10px;display:block;object-fit:contain;background:#18191a;}\n");
+        w.write(".media-vid{max-width:360px;max-height:360px;border-radius:10px;background:#000;}\n");
+        w.write(".media-aud{max-width:320px;height:40px;}\n");
+        w.write(".media-file{color:#4da3ff;text-decoration:none;font-size:13px;}\n");
+        w.write(".footer{text-align:center;color:#8e8e93;font-size:12px;padding:24px;}\n");
+        w.write("</style></head><body>\n");
+        w.write("<div class='bar'><h1>Messenger 對話紀錄 (" + escapeHtml(threadId) + ")</h1>");
+        w.write("<input id='q' type='search' placeholder='搜尋關鍵字 / 發送者…' oninput='filterMsgs()'></div>\n");
         w.write("<div class='wrap' id='list'>\n");
     }
 
-    private static void writeHtmlFooter(BufferedWriter w, int total) throws Exception {
-        w.write("</div><script>");
-        w.write("const total=" + total + ";document.getElementById('st').textContent='共 '+total+' 則';");
-        w.write("function filterMsgs(){const q=document.getElementById('q').value.trim().toLowerCase();");
-        w.write("const items=document.querySelectorAll('.msg');let shown=0;");
-        w.write("for(const el of items){const hit=!q||el.textContent.toLowerCase().includes(q);");
-        w.write("el.classList.toggle('hidden',!hit);if(hit)shown++;}");
-        w.write("document.getElementById('st').textContent=q?('符合 '+shown+' / '+total+' 則'):('共 '+total+' 則');}");
-        w.write("</script></body></html>");
+    private static void writeHtmlFooter(BufferedWriter w, int total, int mediaCount) throws Exception {
+        w.write("</div><div class='footer'>共匯出 " + total + " 則訊息、" + mediaCount + " 個媒體檔案</div>\n");
+        w.write("<script>function filterMsgs(){var q=document.getElementById('q').value.toLowerCase();");
+        w.write("var ms=document.getElementsByClassName('msg');");
+        w.write("for(var i=0;i<ms.length;i++){ms[i].style.display=(!q||ms[i].textContent.toLowerCase().indexOf(q)>=0)?'':'none';}}</script>\n");
+        w.write("</body></html>\n");
     }
 
     private static String escapeHtml(String s) {
@@ -384,8 +906,10 @@ public final class ChatExporter {
     }
 
     private static void notifyProgress() {
-        Runnable r = onProgressCallback;
-        if (r != null) mainHandler.post(r);
+        Runnable cb = onProgressCallback;
+        if (cb != null) {
+            mainHandler.post(cb);
+        }
     }
 
     private static void toast(Context ctx, String msg) {

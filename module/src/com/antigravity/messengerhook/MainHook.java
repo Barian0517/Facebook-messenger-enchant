@@ -41,5 +41,11 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "FloatingOverlayManager init error: " + t);
         }
+
+        try {
+            ChatExporter.init(lpparam);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "ChatExporter init error: " + t);
+        }
     }
 }
