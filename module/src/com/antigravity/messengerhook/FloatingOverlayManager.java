@@ -8,6 +8,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -36,6 +37,7 @@ public final class FloatingOverlayManager {
 
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         ReadReceiptHook.setOnPendingStateChanged(FloatingOverlayManager::refreshButtonBadge);
+        ChatExporter.setOnProgressCallback(FloatingOverlayManager::refreshButtonBadge);
 
         XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
             @Override
@@ -109,7 +111,11 @@ public final class FloatingOverlayManager {
 
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(999f);
-        if (hasPending) {
+        if (ChatExporter.isAutoLoading()) {
+            bg.setColor(Color.parseColor("#E6FF6D00"));
+            bg.setStroke(3, Color.parseColor("#FFD180"));
+            btn.setText("⏳ 載入中");
+        } else if (hasPending) {
             bg.setColor(Color.parseColor("#E60084FF"));
             bg.setStroke(3, Color.parseColor("#00E676"));
             btn.setText("● 已讀");
@@ -168,7 +174,11 @@ public final class FloatingOverlayManager {
                     if (moved[0]) {
                         ModuleConfig.saveFloatPos(activity, v.getX(), v.getY());
                     } else if (!longPressFired[0] && (System.currentTimeMillis() - downTime[0] < 550)) {
-                        ReadReceiptHook.sendReadReceiptForCurrentThread(activity);
+                        if (ChatExporter.isAutoLoading()) {
+                            ChatExporter.stopAutoLoad(activity, "已手動停止自動載入歷史訊息");
+                        } else {
+                            ReadReceiptHook.sendReadReceiptForCurrentThread(activity);
+                        }
                     }
                     return true;
 
@@ -215,11 +225,33 @@ public final class FloatingOverlayManager {
             TextView status = new TextView(activity);
             status.setText("當前攔截：" + ReadReceiptHook.getCurrentTargetSummary()
                     + "\n本地資料庫已收錄訊息：" + AntiRecallHook.getTotalSavedCount() + " 則"
+                    + "\n對話匯出：" + ChatExporter.getAutoLoadStatusSummary(activity)
                     + "\nDEX 自動分析：" + DexResolver.lastStatus);
-            status.setPadding(0, 12, 0, 20);
+            status.setPadding(0, 12, 0, 16);
             panel.addView(status);
 
+            final AlertDialog[] dialogRef = new AlertDialog[1];
+
+            Button btnAutoLoad = new Button(activity);
+            btnAutoLoad.setText(ChatExporter.isAutoLoading()
+                    ? "⏹ 停止自動載入歷史訊息"
+                    : "⏬ 自動載入本對話歷史訊息");
+            btnAutoLoad.setOnClickListener(v -> {
+                if (dialogRef[0] != null) dialogRef[0].dismiss();
+                ChatExporter.toggleAutoLoadHistory(activity);
+            });
+            panel.addView(btnAutoLoad);
+
+            Button btnExportHtml = new Button(activity);
+            btnExportHtml.setText("🌐 匯出本對話紀錄為 HTML 網頁");
+            btnExportHtml.setOnClickListener(v -> {
+                if (dialogRef[0] != null) dialogRef[0].dismiss();
+                ChatExporter.exportCurrentThreadToHtml(activity);
+            });
+            panel.addView(btnExportHtml);
+
             TextView logHeader = new TextView(activity);
+            logHeader.setPadding(0, 16, 0, 4);
             logHeader.setText("已救回的撤回訊息 (🚫)：");
             panel.addView(logHeader);
 
@@ -241,9 +273,9 @@ public final class FloatingOverlayManager {
             ScrollView sv = new ScrollView(activity);
             sv.addView(logView);
             panel.addView(sv, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 360));
+                    ViewGroup.LayoutParams.MATCH_PARENT, 320));
 
-            new AlertDialog.Builder(activity)
+            dialogRef[0] = new AlertDialog.Builder(activity)
                     .setTitle("Messenger 防已讀 / 防撤回")
                     .setView(panel)
                     .setPositiveButton("一鍵發送已讀", (d, w) ->

@@ -85,6 +85,17 @@ public final class AntiRecallHook {
     // Active schema reference for ChildResultSetUtils / getters
     private static volatile MessageListSchema activeSchema = SCHEMA_590;
 
+    // Most recently loaded conversation threadId (used by ChatExporter)
+    private static volatile String currentActiveThreadId = null;
+
+    public static String getCurrentActiveThreadId() {
+        return currentActiveThreadId;
+    }
+
+    public static Context getAppContext() {
+        return appContext;
+    }
+
     // Maps JQLResultSet -> (row -> RowOverrides)
     private static final Map<Object, Map<Integer, RowOverrides>> restoredSets =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -794,6 +805,11 @@ public final class AntiRecallHook {
                 String sender = (sch.senderCol >= 0) ? safeGetString(rs, r, sch.senderCol) : "";
                 String text = (sch.textCol >= 0) ? safeGetString(rs, r, sch.textCol) : null;
                 String threadId = (sch.threadIdCol >= 0) ? safeGetString(rs, r, sch.threadIdCol) : "";
+                if (threadId != null && !threadId.isEmpty()) {
+                    currentActiveThreadId = threadId;
+                }
+                Long realTsObj = (colCount == VERIFIED_590_COL_COUNT) ? safeGetNullableLong(rs, r, 74) : null;
+                long realMsgTs = (realTsObj != null && realTsObj > 1_000_000_000_000L) ? realTsObj : 0L;
 
                 MessageDatabaseHelper.SavedMessage existing = db.getMessage(msgId);
 
@@ -840,8 +856,13 @@ public final class AntiRecallHook {
                 if (existing == null && (renderType == null || renderType != 1) && !Boolean.TRUE.equals(isUnsentFlag)) {
                     String snap = buildRowSnapshot(rs, r, colCount, sch);
                     String saveText = (text != null && !text.isEmpty()) ? text : "[媒體/貼圖/語音]";
-                    db.insertNormalIfAbsent(msgId, threadId, sender, saveText, snap);
-                } else if (existing != null && !existing.isRecalled
+                    db.insertNormalIfAbsent(msgId, threadId, sender, saveText, snap, realMsgTs);
+                } else if (existing != null && !existing.isRecalled && realMsgTs > 0
+                        && (renderType == null || renderType != 1) && !Boolean.TRUE.equals(isUnsentFlag)) {
+                    // Backfill real msg_timestamp for existing rows if missing
+                    db.insertNormalIfAbsent(msgId, threadId, sender, existing.text, existing.snapshot, realMsgTs);
+                }
+                if (existing != null && !existing.isRecalled
                         && isInPlaceRecalled(rs, r, colCount, sch, existing, text, renderType, isUnsentFlag)) {
                     String displayText = (existing.text != null && !existing.text.equals("[媒體/貼圖/語音]")) ? existing.text : "";
                     RowOverrides ov = buildRestoreOverridesFromSnapshot(

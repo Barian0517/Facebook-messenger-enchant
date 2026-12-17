@@ -18,7 +18,7 @@ import java.util.List;
 public final class MessageDatabaseHelper extends SQLiteOpenHelper {
 
     private static final String DB_NAME = "ag_messenger_anti_recall_v5.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
     private static final String TABLE_MESSAGES = "messages";
 
     private static volatile MessageDatabaseHelper instance;
@@ -68,18 +68,32 @@ public final class MessageDatabaseHelper extends SQLiteOpenHelper {
                         "snapshot TEXT NOT NULL, " +
                         "overrides_json TEXT DEFAULT '', " +
                         "timestamp INTEGER DEFAULT 0, " +
-                        "is_recalled INTEGER DEFAULT 0" +
+                        "is_recalled INTEGER DEFAULT 0, " +
+                        "msg_timestamp INTEGER DEFAULT 0" +
                         ")"
         );
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_v4_thread ON " + TABLE_MESSAGES + "(thread_id, sender_name, is_recalled, timestamp DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_v5_export ON " + TABLE_MESSAGES + "(thread_id, msg_timestamp ASC)");
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) {
+            try {
+                db.execSQL("ALTER TABLE " + TABLE_MESSAGES + " ADD COLUMN msg_timestamp INTEGER DEFAULT 0");
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_v5_export ON " + TABLE_MESSAGES + "(thread_id, msg_timestamp ASC)");
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public synchronized void insertNormalIfAbsent(String messageId, String threadId, String senderName,
                                                   String text, String snapshot) {
+        insertNormalIfAbsent(messageId, threadId, senderName, text, snapshot, 0L);
+    }
+
+    public synchronized void insertNormalIfAbsent(String messageId, String threadId, String senderName,
+                                                  String text, String snapshot, long msgTimestamp) {
         if (messageId == null || text == null || text.isEmpty()) return;
         try {
             SQLiteDatabase db = getWritableDatabase();
@@ -91,7 +105,15 @@ public final class MessageDatabaseHelper extends SQLiteOpenHelper {
             cv.put("snapshot", snapshot != null ? snapshot : "{}");
             cv.put("timestamp", System.currentTimeMillis());
             cv.put("is_recalled", 0);
-            db.insertWithOnConflict(TABLE_MESSAGES, null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+            cv.put("msg_timestamp", msgTimestamp > 0 ? msgTimestamp : System.currentTimeMillis());
+            long rowId = db.insertWithOnConflict(TABLE_MESSAGES, null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+            // Backfill real msg_timestamp if row already existed with 0
+            if (rowId == -1L && msgTimestamp > 0) {
+                ContentValues up = new ContentValues();
+                up.put("msg_timestamp", msgTimestamp);
+                db.update(TABLE_MESSAGES, up, "message_id = ? AND (msg_timestamp IS NULL OR msg_timestamp = 0)",
+                        new String[]{messageId});
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -241,6 +263,79 @@ public final class MessageDatabaseHelper extends SQLiteOpenHelper {
             if (c != null) c.close();
         }
         return set;
+    }
+
+    public synchronized int getThreadMessageCount(String threadId) {
+        if (threadId == null || threadId.isEmpty()) return 0;
+        Cursor c = null;
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            c = db.rawQuery("SELECT COUNT(*) FROM " + TABLE_MESSAGES
+                    + " WHERE thread_id = ? AND (is_recalled = 0 OR overrides_json != '')",
+                    new String[]{threadId});
+            if (c != null && c.moveToFirst()) return c.getInt(0);
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return 0;
+    }
+
+    public synchronized long getOldestTimestampForThread(String threadId) {
+        if (threadId == null || threadId.isEmpty()) return 0L;
+        Cursor c = null;
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            c = db.rawQuery("SELECT MIN(CASE WHEN msg_timestamp > 0 THEN msg_timestamp ELSE timestamp END) FROM "
+                    + TABLE_MESSAGES + " WHERE thread_id = ? AND (is_recalled = 0 OR overrides_json != '')",
+                    new String[]{threadId});
+            if (c != null && c.moveToFirst()) return c.getLong(0);
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return 0L;
+    }
+
+    /**
+     * Streams all messages in a thread ordered chronologically (oldest -> newest)
+     * directly to a callback without loading all rows into RAM (safe for 100,000+ messages).
+     */
+    public interface RowConsumer {
+        void accept(String messageId, String senderName, String text, long ts, boolean isRecalled);
+    }
+
+    public synchronized int streamThreadMessages(String threadId, RowConsumer consumer) {
+        if (threadId == null || threadId.isEmpty() || consumer == null) return 0;
+        Cursor c = null;
+        int count = 0;
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            c = db.rawQuery(
+                    "SELECT message_id, sender_name, text, " +
+                            "CASE WHEN msg_timestamp > 0 THEN msg_timestamp ELSE timestamp END AS ts, " +
+                            "is_recalled " +
+                            "FROM " + TABLE_MESSAGES + " " +
+                            "WHERE thread_id = ? AND (is_recalled = 0 OR overrides_json != '') " +
+                            "ORDER BY ts ASC, message_id ASC",
+                    new String[]{threadId});
+            if (c != null) {
+                while (c.moveToNext()) {
+                    consumer.accept(
+                            c.getString(0),
+                            c.getString(1),
+                            c.getString(2),
+                            c.getLong(3),
+                            c.getInt(4) == 1
+                    );
+                    count++;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return count;
     }
 
     public synchronized int getTotalMessageCount() {
