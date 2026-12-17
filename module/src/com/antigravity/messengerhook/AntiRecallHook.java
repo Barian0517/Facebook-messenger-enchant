@@ -241,6 +241,22 @@ public final class AntiRecallHook {
         return db.getRecalledMessages(limit);
     }
 
+    private static volatile long lastSeenOldestMsgTs = Long.MAX_VALUE;
+    private static volatile String lastSeenOldestMsgId = "";
+
+    public static void resetScrollProgressTracker() {
+        lastSeenOldestMsgTs = Long.MAX_VALUE;
+        lastSeenOldestMsgId = "";
+    }
+
+    public static long getLastSeenOldestMsgTs() {
+        return lastSeenOldestMsgTs;
+    }
+
+    public static String getLastSeenOldestMsgId() {
+        return lastSeenOldestMsgId;
+    }
+
     public static int getTotalSavedCount() {
         MessageDatabaseHelper db = MessageDatabaseHelper.getInstance(appContext);
         return db != null ? db.getTotalMessageCount() : 0;
@@ -810,6 +826,12 @@ public final class AntiRecallHook {
                 }
                 Long realTsObj = (colCount == VERIFIED_590_COL_COUNT) ? safeGetNullableLong(rs, r, 74) : null;
                 long realMsgTs = (realTsObj != null && realTsObj > 1_000_000_000_000L) ? realTsObj : 0L;
+                if (realMsgTs > 0 && realMsgTs < lastSeenOldestMsgTs) {
+                    lastSeenOldestMsgTs = realMsgTs;
+                    lastSeenOldestMsgId = msgId;
+                } else if (lastSeenOldestMsgId.isEmpty() && r == 0) {
+                    lastSeenOldestMsgId = msgId;
+                }
 
                 MessageDatabaseHelper.SavedMessage existing = db.getMessage(msgId);
 

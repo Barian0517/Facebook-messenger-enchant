@@ -62,6 +62,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class ChatExporter {
 
     private static final ExecutorService exportExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService tamCacheExecutor = Executors.newFixedThreadPool(2);
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private static final Pattern UUID_PATTERN = Pattern.compile(
@@ -70,13 +71,18 @@ public final class ChatExporter {
 
     // Captured E2EE TamAttachmentProvider URIs & URI template
     private static final ConcurrentHashMap<String, String> tamTokenToUri = new ConcurrentHashMap<>();
+    private static final Set<String> tamCachingInFlight = ConcurrentHashMap.newKeySet();
     private static volatile String tamUriPrefix = null;
     private static volatile String tamUriSuffix = null;
 
     private static volatile boolean autoLoading = false;
+    private static volatile boolean turboSkipping = false;
+    private static volatile boolean autoExportOnFinish = true;
     private static volatile String autoLoadThreadId = null;
     private static WeakReference<Activity> autoLoadActivityRef = new WeakReference<>(null);
-    private static int lastKnownCount = 0;
+    private static volatile int lastKnownCount = 0;
+    private static long lastTrackedOldestTs = Long.MAX_VALUE;
+    private static String lastTrackedOldestId = "";
     private static int stagnantTicks = 0;
     private static Runnable onProgressCallback = null;
 
@@ -137,6 +143,48 @@ public final class ChatExporter {
             XposedBridge.log(MainHook.TAG + "Captured TAM URI template: " + prefix + "<UUID>" + suffix);
             saveTamTemplate(AntiRecallHook.getAppContext(), prefix, suffix);
         }
+        // Immediately persist decrypted E2EE media to local disk while on screen so unloading never loses it
+        cacheTamMediaAsync(uuid, uriStr);
+    }
+
+    private static File getTamLocalCacheFile(Context ctx, String uuid) {
+        if (ctx == null || uuid == null) return null;
+        File dir = new File(ctx.getFilesDir(), "ag_media");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, "tam_" + uuid.toUpperCase(Locale.US) + ".dat");
+    }
+
+    private static void cacheTamMediaAsync(final String uuid, final String uriStr) {
+        final Context ctx = AntiRecallHook.getAppContext();
+        if (ctx == null || uuid == null || uriStr == null) return;
+        final File outFile = getTamLocalCacheFile(ctx, uuid);
+        if (outFile == null || outFile.exists()) return;
+        if (!tamCachingInFlight.add(uuid)) return;
+        tamCacheExecutor.execute(() -> {
+            try {
+                if (outFile.exists()) return;
+                try (InputStream is = ctx.getContentResolver().openInputStream(Uri.parse(uriStr))) {
+                    if (is == null) return;
+                    File tmp = new File(outFile.getAbsolutePath() + ".tmp");
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[16384];
+                        int n, total = 0;
+                        while ((n = is.read(buf)) > 0 && total < 20 * 1024 * 1024) {
+                            fos.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    if (tmp.length() > 0) {
+                        tmp.renameTo(outFile);
+                    } else {
+                        tmp.delete();
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                tamCachingInFlight.remove(uuid);
+            }
+        });
     }
 
     private static void saveTamTemplate(Context ctx, String prefix, String suffix) {
@@ -173,6 +221,14 @@ public final class ChatExporter {
         return autoLoading;
     }
 
+    public static boolean isTurboSkipping() {
+        return autoLoading && turboSkipping;
+    }
+
+    public static int getLiveSavedCount() {
+        return lastKnownCount;
+    }
+
     public static void setOnProgressCallback(Runnable cb) {
         onProgressCallback = cb;
     }
@@ -187,12 +243,18 @@ public final class ChatExporter {
         String oldestStr = (oldest > 1_000_000_000_000L)
                 ? new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(new Date(oldest))
                 : "未知";
-        return (autoLoading ? "⏳ 自動拉取中 | " : "") + "本對話已收錄 " + cnt + " 則 (最舊: " + oldestStr + ")";
+        String prefix = autoLoading ? (turboSkipping ? "⚡ 快進至斷點中 | " : "⏳ 邊滑邊存中 | ") : "";
+        return prefix + "本對話已收錄 " + cnt + " 則 (最舊: " + oldestStr + ")";
     }
 
-    public static void toggleAutoLoadHistory(Activity activity) {
+    /**
+     * One-button mode: scrolls upward, continuously saves text + media to disk
+     * (fast-forwarding past already-saved pages from previous sessions), and
+     * automatically exports HTML when stopped or upon reaching the top.
+     */
+    public static void startScrollSaveAndExport(Activity activity) {
         if (autoLoading) {
-            stopAutoLoad(activity, "已手動停止自動載入歷史訊息");
+            stopAutoLoadAndExport(activity, "已停止滑動，正在將已存紀錄匯出為 HTML…");
             return;
         }
         String tid = AntiRecallHook.getCurrentActiveThreadId();
@@ -208,24 +270,42 @@ public final class ChatExporter {
         XposedBridge.log(MainHook.TAG + "ChatExporter matched listView: " + recycler.getClass().getName()
                 + " (" + recycler.getWidth() + "x" + recycler.getHeight() + ")");
 
+        AntiRecallHook.resetScrollProgressTracker();
         autoLoading = true;
+        turboSkipping = false;
+        autoExportOnFinish = true;
         autoLoadThreadId = tid;
         autoLoadActivityRef = new WeakReference<>(activity);
         MessageDatabaseHelper db = MessageDatabaseHelper.getInstance(activity);
         lastKnownCount = (db != null) ? db.getThreadMessageCount(tid) : 0;
+        lastTrackedOldestTs = Long.MAX_VALUE;
+        lastTrackedOldestId = "";
         stagnantTicks = 0;
 
-        toast(activity, "開始自動向上載入歷史訊息…（單擊橘色懸浮球可隨時暫停）");
+        toast(activity, "開始邊滑邊存（文字與媒體即時寫入硬碟）！\n單擊橘色懸浮球可隨時停止並立即匯出 HTML");
         notifyProgress();
-        mainHandler.postDelayed(autoScrollTick, 600);
+        mainHandler.postDelayed(autoScrollTick, 500);
+    }
+
+    public static void toggleAutoLoadHistory(Activity activity) {
+        startScrollSaveAndExport(activity);
     }
 
     public static void stopAutoLoad(Context ctx, String reason) {
         autoLoading = false;
+        turboSkipping = false;
         mainHandler.removeCallbacks(autoScrollTick);
         notifyProgress();
         if (reason != null && ctx != null) {
             toast(ctx, reason);
+        }
+    }
+
+    public static void stopAutoLoadAndExport(Context ctx, String reason) {
+        boolean shouldExport = autoExportOnFinish;
+        stopAutoLoad(ctx, reason);
+        if (shouldExport && ctx != null) {
+            exportCurrentThreadToHtml(ctx);
         }
     }
 
@@ -240,12 +320,13 @@ public final class ChatExporter {
             }
             View listView = findMessageListView(act);
             if (listView == null) {
-                stopAutoLoad(act, "已離開聊天室，自動載入已暫停（進度已保存）");
+                stopAutoLoadAndExport(act, "已離開聊天室，進度已保存並自動匯出 HTML…");
                 return;
             }
 
+            int scrollStep = turboSkipping ? -4800 : -2400;
             try {
-                listView.scrollBy(0, -2400);
+                listView.scrollBy(0, scrollStep);
             } catch (Throwable ignored) {
             }
             dispatchSwipeDown(listView);
@@ -253,19 +334,34 @@ public final class ChatExporter {
             MessageDatabaseHelper db = MessageDatabaseHelper.getInstance(act);
             int nowCount = (db != null && autoLoadThreadId != null)
                     ? db.getThreadMessageCount(autoLoadThreadId) : lastKnownCount;
+            long seenOldestTs = AntiRecallHook.getLastSeenOldestMsgTs();
+            String seenOldestId = AntiRecallHook.getLastSeenOldestMsgId();
+
             if (nowCount > lastKnownCount) {
+                // Actively saving brand-new older messages
                 lastKnownCount = nowCount;
+                if (seenOldestTs < lastTrackedOldestTs) lastTrackedOldestTs = seenOldestTs;
+                if (seenOldestId != null && !seenOldestId.isEmpty()) lastTrackedOldestId = seenOldestId;
+                turboSkipping = false;
+                stagnantTicks = 0;
+            } else if (seenOldestTs < lastTrackedOldestTs
+                    || (seenOldestId != null && !seenOldestId.isEmpty() && !seenOldestId.equals(lastTrackedOldestId))) {
+                // Still moving backward past already-saved pages -> turbo fast-forward toward breakpoint!
+                if (seenOldestTs < lastTrackedOldestTs) lastTrackedOldestTs = seenOldestTs;
+                if (seenOldestId != null && !seenOldestId.isEmpty()) lastTrackedOldestId = seenOldestId;
+                turboSkipping = true;
                 stagnantTicks = 0;
             } else {
+                turboSkipping = false;
                 stagnantTicks++;
             }
             notifyProgress();
 
-            if (stagnantTicks >= 16) {
-                stopAutoLoad(act, "已達歷史最頂端或暫無更多舊訊息！共收錄 " + nowCount + " 則");
+            if (stagnantTicks >= 20) {
+                stopAutoLoadAndExport(act, "已達歷史最頂端（共收錄 " + nowCount + " 則），正在自動匯出 HTML…");
                 return;
             }
-            mainHandler.postDelayed(this, 750);
+            mainHandler.postDelayed(this, turboSkipping ? 360L : 700L);
         }
     };
 
@@ -682,6 +778,13 @@ public final class ChatExporter {
     private static byte[] readTamTokenBytes(Context appCtx, String uuid) {
         if (uuid == null || appCtx == null) return null;
         String upper = uuid.toUpperCase(Locale.US);
+        // 1. Check our persistent live-saved local cache first (survives Messenger UI unloading)
+        File localTam = getTamLocalCacheFile(appCtx, upper);
+        if (localTam != null && localTam.isFile() && localTam.length() > 0) {
+            byte[] cached = readFileBytes(localTam, 20 * 1024 * 1024);
+            if (cached != null && cached.length > 0) return cached;
+        }
+        // 2. Fallback to live TamAttachmentProvider ContentResolver query
         List<String> candidates = new ArrayList<>();
         String exact = tamTokenToUri.get(upper);
         if (exact != null) candidates.add(exact);

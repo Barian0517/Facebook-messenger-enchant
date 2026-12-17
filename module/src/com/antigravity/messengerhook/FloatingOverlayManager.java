@@ -114,7 +114,11 @@ public final class FloatingOverlayManager {
         if (ChatExporter.isAutoLoading()) {
             bg.setColor(Color.parseColor("#E6FF6D00"));
             bg.setStroke(3, Color.parseColor("#FFD180"));
-            btn.setText("⏳ 載入中");
+            if (ChatExporter.isTurboSkipping()) {
+                btn.setText("⚡ 快進中");
+            } else {
+                btn.setText("⏳ " + ChatExporter.getLiveSavedCount() + "則");
+            }
         } else if (hasPending) {
             bg.setColor(Color.parseColor("#E60084FF"));
             bg.setStroke(3, Color.parseColor("#00E676"));
@@ -175,7 +179,7 @@ public final class FloatingOverlayManager {
                         ModuleConfig.saveFloatPos(activity, v.getX(), v.getY());
                     } else if (!longPressFired[0] && (System.currentTimeMillis() - downTime[0] < 550)) {
                         if (ChatExporter.isAutoLoading()) {
-                            ChatExporter.stopAutoLoad(activity, "已手動停止自動載入歷史訊息");
+                            ChatExporter.stopAutoLoadAndExport(activity, "已停止滑動，正在自動匯出 HTML…");
                         } else {
                             ReadReceiptHook.sendReadReceiptForCurrentThread(activity);
                         }
@@ -234,16 +238,16 @@ public final class FloatingOverlayManager {
 
             Button btnAutoLoad = new Button(activity);
             btnAutoLoad.setText(ChatExporter.isAutoLoading()
-                    ? "⏹ 停止自動載入歷史訊息"
-                    : "⏬ 自動載入本對話歷史訊息");
+                    ? "⏹ 停止並立即匯出 HTML"
+                    : "🚀 一鍵邊滑邊存並匯出 HTML");
             btnAutoLoad.setOnClickListener(v -> {
                 if (dialogRef[0] != null) dialogRef[0].dismiss();
-                ChatExporter.toggleAutoLoadHistory(activity);
+                ChatExporter.startScrollSaveAndExport(activity);
             });
             panel.addView(btnAutoLoad);
 
             Button btnExportHtml = new Button(activity);
-            btnExportHtml.setText("🌐 匯出本對話紀錄為 HTML 網頁");
+            btnExportHtml.setText("🌐 僅匯出目前已存紀錄 (不滑動)");
             btnExportHtml.setOnClickListener(v -> {
                 if (dialogRef[0] != null) dialogRef[0].dismiss();
                 ChatExporter.exportCurrentThreadToHtml(activity);
