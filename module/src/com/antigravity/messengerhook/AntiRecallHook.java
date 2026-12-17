@@ -218,6 +218,7 @@ public final class AntiRecallHook {
             appContext = ctx.getApplicationContext();
             MessageDatabaseHelper db = MessageDatabaseHelper.getInstance(appContext);
             if (db != null) {
+                db.cleanupFalsePositiveRecalls();
                 recalledMessageIds.addAll(db.getAllRecalledIds());
             }
         }

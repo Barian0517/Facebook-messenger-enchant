@@ -207,6 +207,23 @@ public final class MessageDatabaseHelper extends SQLiteOpenHelper {
         return list;
     }
 
+    /**
+     * Cleans up any historical false-positive in-place recall entries (such as Reels/XMA cards
+     * whose fallback text cleared on hydration without any actual isUnsent bool or unsentTimestamp).
+     */
+    public synchronized void cleanupFalsePositiveRecalls() {
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            db.execSQL(
+                    "UPDATE " + TABLE_MESSAGES +
+                            " SET is_recalled = 0, overrides_json = '' " +
+                            " WHERE is_recalled = 1 AND message_id LIKE 'mid.%' " +
+                            " AND overrides_json LIKE '%\"b\":{}%' AND overrides_json LIKE '%\"l\":{}%'"
+            );
+        } catch (Throwable ignored) {
+        }
+    }
+
     public synchronized java.util.Set<String> getAllRecalledIds() {
         java.util.Set<String> set = new java.util.HashSet<>();
         Cursor c = null;
