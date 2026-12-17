@@ -109,22 +109,15 @@ public final class ChatExporter {
                     "com.facebook.xapp.messaging.composer.broadcast.transportagnostic.attachment.source.TamAttachmentProvider",
                     lpparam.classLoader
             );
-            XposedBridge.hookAllMethods(tamCls, "openFile", uriCaptureHook);
-            XposedBridge.hookAllMethods(tamCls, "openAssetFile", uriCaptureHook);
-            XposedBridge.hookAllMethods(tamCls, "openTypedAssetFile", uriCaptureHook);
-            XposedBridge.hookAllMethods(tamCls, "query", uriCaptureHook);
-            XposedBridge.log(MainHook.TAG + "Hooked TamAttachmentProvider for E2EE media export");
+            // Walk superclass chain because Meta's FbContentProvider implements openFile/openAssetFile on a base class
+            for (Class<?> c = tamCls; c != null && c != Object.class; c = c.getSuperclass()) {
+                XposedBridge.hookAllMethods(c, "openFile", uriCaptureHook);
+                XposedBridge.hookAllMethods(c, "openAssetFile", uriCaptureHook);
+                XposedBridge.hookAllMethods(c, "openTypedAssetFile", uriCaptureHook);
+            }
+            XposedBridge.log(MainHook.TAG + "Hooked TamAttachmentProvider (+superclasses) for E2EE media export");
         } catch (Throwable t) {
-            XposedBridge.log(MainHook.TAG + "TamAttachmentProvider direct hook skip: " + t);
-        }
-
-        // Also hook base ContentProvider.openAssetFile/openFile in case TamAttachmentProvider inherits them
-        try {
-            XposedHelpers.findAndHookMethod(ContentProvider.class, "openAssetFile",
-                    Uri.class, String.class, uriCaptureHook);
-            XposedHelpers.findAndHookMethod(ContentProvider.class, "openFile",
-                    Uri.class, String.class, uriCaptureHook);
-        } catch (Throwable ignored) {
+            XposedBridge.log(MainHook.TAG + "TamAttachmentProvider hook skip: " + t);
         }
     }
 
@@ -301,11 +294,12 @@ public final class ChatExporter {
         }
     }
 
-    public static void stopAutoLoadAndExport(Context ctx, String reason) {
+    public static void stopAutoLoadAndExport(final Context ctx, String reason) {
         boolean shouldExport = autoExportOnFinish;
         stopAutoLoad(ctx, reason);
         if (shouldExport && ctx != null) {
-            exportCurrentThreadToHtml(ctx);
+            // Wait 1.5s for any in-flight Messenger JQLResultSet page to finish writing to SQLite
+            mainHandler.postDelayed(() -> exportCurrentThreadToHtml(ctx), 1500L);
         }
     }
 
@@ -324,7 +318,8 @@ public final class ChatExporter {
                 return;
             }
 
-            int scrollStep = turboSkipping ? -4800 : -2400;
+            // Gentle lossless scroll so Messenger loads every page without skipping
+            int scrollStep = turboSkipping ? -2400 : -1400;
             try {
                 listView.scrollBy(0, scrollStep);
             } catch (Throwable ignored) {
@@ -357,11 +352,11 @@ public final class ChatExporter {
             }
             notifyProgress();
 
-            if (stagnantTicks >= 20) {
+            if (stagnantTicks >= 28) {
                 stopAutoLoadAndExport(act, "已達歷史最頂端（共收錄 " + nowCount + " 則），正在自動匯出 HTML…");
                 return;
             }
-            mainHandler.postDelayed(this, turboSkipping ? 360L : 700L);
+            mainHandler.postDelayed(this, turboSkipping ? 500L : 850L);
         }
     };
 
