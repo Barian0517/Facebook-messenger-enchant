@@ -996,28 +996,8 @@ public final class AntiRecallHook {
             if (unsentTs != null && unsentTs > 1_000_000_000_000L) return true;
         }
         if (curRenderType != null && curRenderType == 1) return true;
-        if ((curText == null || curText.isEmpty()) && existing.text != null
-                && !existing.text.isEmpty() && !existing.text.equals("[媒體/貼圖/語音]")) {
-            return true;
-        }
         try {
             JSONObject root = new JSONObject(existing.snapshot);
-            if (sch.stickerMetaCol >= 0) {
-                JSONObject strs = root.optJSONObject("s");
-                String sk = String.valueOf(sch.stickerMetaCol);
-                if (strs != null && strs.has(sk)) {
-                    String curMeta = safeGetString(rs, row, sch.stickerMetaCol);
-                    if (curMeta == null || curMeta.isEmpty()) return true;
-                }
-            }
-            if (sch.renderTypeCol >= 0) {
-                JSONObject ints = root.optJSONObject("i");
-                String rk = String.valueOf(sch.renderTypeCol);
-                if (ints != null && ints.has(rk) && curRenderType != null
-                        && curRenderType.intValue() != ints.optInt(rk)) {
-                    return true;
-                }
-            }
             // Adaptive fallback for unknown future colCount: detect false->true bool flip
             if (sch.openUnsentCol == -1) {
                 JSONObject bools = root.optJSONObject("b");
